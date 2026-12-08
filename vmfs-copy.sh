@@ -191,7 +191,7 @@ ensure_sudo() {
   fi
 
   if [[ -z $KEEPALIVE_PID ]] || ! kill -0 "$KEEPALIVE_PID" 2>/dev/null; then
-    ( while true; do sudo -n true 2>/dev/null; sleep 50; done ) & KEEPALIVE_PID=$!
+    ( while kill -0 $$ 2>/dev/null; do sudo -n true 2>/dev/null; sleep 50; done ) & KEEPALIVE_PID=$!
   fi
   return 0
 }
@@ -207,8 +207,10 @@ src_is_mounted() {
 # cycled or re-attached through usbipd, the disk comes back under a different
 # /dev node and the old vmfs6-fuse is orphaned: /proc/mounts still lists the
 # mount, but every read returns ENOTCONN (Transport endpoint not connected).
-# Probes are time-boxed because a wedged daemon blocks in the kernel forever,
-# which would otherwise hang the dashboard rather than report a bad mount.
+# The old daemon may also still run and return other errors or an empty list.
+#
+# Slow is not stale. vmfs6-fuse answers one request at a time and retries bad
+# sectors, so during a rescue a listing can take longer than the probe waits.
 #------------------------------------------------------------------------------
 PROBE_TIMEOUT=8
 
@@ -220,17 +222,42 @@ probe() {
   fi
 }
 
-src_readable() {
-  probe $SUDO ls -1 -- "$1" >/dev/null 2>&1
+# LIVE, FREE (not mounted), BUSY (no answer in time), DENIED (root only), STALE
+# (reads fail) or EMPTY. A VMFS root always lists its .sf system files, so a
+# mounted source with nothing in it is not a working datastore. Anything that is
+# not clearly an error counts as BUSY, as in vmfs-attach.ps1.
+mount_state() {
+  local p=${1:-$SRC} out rc
+  src_is_mounted "$p" || { printf 'FREE\n'; return; }
+  out=$(probe $SUDO env LC_ALL=C ls -1A -- "$p" 2>&1); rc=$?
+  case $rc in
+    0) if [[ -n $out ]]; then printf 'LIVE\n'; else printf 'EMPTY\n'; fi ;;
+    1|2) if [[ $out == *'Permission denied'* || $out == sudo:* ]]; then printf 'DENIED\n'; else printf 'STALE\n'; fi ;;
+    *) printf 'BUSY\n' ;;
+  esac
 }
 
-mount_state() {   # LIVE | STALE | FREE
-  local p=${1:-$SRC}
-  if src_is_mounted "$p"; then
-    if src_readable "$p"; then printf 'LIVE\n'; else printf 'STALE\n'; fi
-  else
-    printf 'FREE\n'
-  fi
+# Copies running in any window of this distro, one per line. The copier itself
+# counts, because between two disks neither ddrescue nor rsync is running. This
+# script and its subshells share a process group, which tells them from others.
+running_copies() {
+  local list
+  list=$(ps -eo pid=,pgid=,comm=,args= 2>/dev/null) && [[ -n $list ]] \
+    || { printf 'unknown, because the process list could not be read\n'; return; }
+  awk -v me="$$" '
+    $1 == me { own = $2 }
+    $3 == "rsync" && / --daemon/ { next }
+    $3 == "ddrescue" || $3 == "rsync" { print $3 " (pid " $1 ")"; next }
+    $4 ~ /(^|\/)bash$/ && $5 ~ /(^|\/)vmfs-copy\.sh$/ { other[$1] = $2 }
+    END { for (p in other) if (other[p] != own) print "vmfs-copy.sh (pid " p ")" }' <<<"$list"
+}
+
+no_copy_running() {   # false, with a message, while any copy may be running
+  local copies; copies=$(running_copies)
+  [[ -z $copies ]] && return 0
+  err "A copy may be running: ${copies//$'\n'/, }. Nothing was unmounted."
+  info "    Let it finish, or stop it in its own window. Close a copier that only shows its menu."
+  return 1
 }
 
 dev_size() {
@@ -279,27 +306,28 @@ detect_vmfs_device() {
 # argv entries keeps the path out of a regex and never touches a daemon that
 # is serving a different datastore.
 fuse_pids_for() {
-  local p=$1 d args
+  local p=$1 d args=()
   for d in /proc/[0-9]*; do
     [[ -r "$d/cmdline" ]] || continue
-    args=$(tr '\0' '\n' < "$d/cmdline" 2>/dev/null) || continue
-    [[ $args == *vmfs*fuse* ]] || continue
-    printf '%s\n' "$args" | grep -qxF -- "$p" || continue
+    mapfile -d '' -t args 2>/dev/null < "$d/cmdline" || continue
+    [[ ${args[0]:-} =~ (^|/)vmfs6?-fuse$ ]] || continue
+    printf '%s\n' "${args[@]:1}" | grep -qxF -- "$p" || continue
     printf '%s\n' "${d#/proc/}"
   done
 }
 
+# Only after the user agreed, and never while a copy runs.
 clear_stale_mount() {
   local p=$1 pid
-  for pid in $(fuse_pids_for "$p"); do $SUDO kill "$pid" 2>/dev/null; done
-  sleep 1
-  for pid in $(fuse_pids_for "$p"); do $SUDO kill -9 "$pid" 2>/dev/null; done
-
   probe $SUDO fusermount -u -- "$p" 2>/dev/null \
     || probe $SUDO fusermount -uz -- "$p" 2>/dev/null \
     || probe $SUDO umount -l -- "$p" 2>/dev/null \
     || probe $SUDO umount -f -- "$p" 2>/dev/null \
     || true
+  sleep 1
+  for pid in $(fuse_pids_for "$p"); do $SUDO kill "$pid" 2>/dev/null; done
+  sleep 1
+  for pid in $(fuse_pids_for "$p"); do $SUDO kill -9 "$pid" 2>/dev/null; done
 
   $SUDO mkdir -p -- "$p" 2>/dev/null || true
   [[ $(mount_state "$p") == FREE ]]
@@ -338,23 +366,42 @@ ensure_source_ready() {
 
   state=$(mount_state "$SRC")
 
-  if [[ $state == STALE ]]; then
-    warn "Source '$SRC' is listed in /proc/mounts but every read fails (stale FUSE endpoint)."
-    info "    ${DIM}The enclosure was unplugged, power cycled or re-attached, so the disk${R}"
-    info "    ${DIM}came back on a different /dev node and the old vmfs6-fuse is orphaned.${R}"
-    if ! command -v vmfs6-fuse >/dev/null 2>&1; then
-      err "vmfs6-fuse is not installed, so the mount cannot be repaired: sudo apt install vmfs6-tools"
-      return 1
-    fi
-    info "  Clearing the orphaned mount ..."
-    if ! clear_stale_mount "$SRC"; then
-      err "Could not clear the stale mount at '$SRC'. Force it off, then rerun:"
-      err "  sudo umount -l '$SRC'"
-      return 1
-    fi
-    ok "Stale mount cleared."
-    state=FREE
+  if [[ $state == BUSY && -z $(running_copies) ]]; then
+    info "'$SRC' is slow to answer. Waiting up to a minute ..."
+    state=$(PROBE_TIMEOUT=60; mount_state "$SRC")
   fi
+
+  case $state in
+    LIVE) return 0 ;;
+    BUSY)
+      warn "'$SRC' is busy or slow, so it was left alone. A running copy or bad sectors can cause this."
+      info "    Try again later. If it never answers and no copy is running: sudo umount '$SRC'"
+      return 1 ;;
+    DENIED)
+      err "'$SRC' is mounted, but only root can read it. Run this script with sudo."
+      return 1 ;;
+    STALE|EMPTY)
+      if [[ $state == EMPTY ]]; then warn "'$SRC' is mounted but lists nothing, not even the VMFS system files."
+      else warn "'$SRC' is mounted, but listing it fails."; fi
+      info "    ${DIM}This happens when the drive was unplugged or attached again: the old${R}"
+      info "    ${DIM}vmfs6-fuse still points at the device that is gone.${R}"
+      if ! command -v vmfs6-fuse >/dev/null 2>&1; then
+        err "vmfs6-fuse is not installed, so it could not be mounted again: sudo apt install vmfs6-tools"
+        return 1
+      fi
+      no_copy_running || return 1
+      if ! confirm "No copy is running. Unmount '$SRC' and mount it again? [y/N]:" n; then
+        err "'$SRC' was left as it is. Unmount it yourself, then run this again: sudo umount '$SRC'"
+        return 1
+      fi
+      no_copy_running || return 1
+      if ! clear_stale_mount "$SRC"; then
+        err "Could not unmount '$SRC'. Force it off, then run this again: sudo umount -l '$SRC'"
+        return 1
+      fi
+      ok "Old mount removed."
+      state=FREE ;;
+  esac
 
   if [[ $state == FREE ]]; then
     dev=$(detect_vmfs_device) || dev=''
@@ -386,10 +433,7 @@ ensure_source_ready() {
     fi
     ok "Mounted ${CY}${dev}${R} at ${CY}${SRC}${R} (read-only)."
   fi
-
-  src_readable "$SRC" && return 0
-  err "Source '$SRC' is mounted but still unreadable."
-  return 1
+  return 0
 }
 
 # When the destination drive drops off, /mnt/d is still there as an empty folder
@@ -404,6 +448,27 @@ dest_is_mounted_drive() {
 
 dest_ready() {
   $SUDO ls -d "$DEST" >/dev/null 2>&1 && df -B1 "$DEST" >/dev/null 2>&1 && dest_is_mounted_drive
+}
+
+# Mounts a Windows drive that is missing from WSL. A drive that answers is never
+# unmounted: then only the folder below it is missing.
+remount_dest() {   # $1 = drive letter as in /mnt/<letter>
+  local droot="/mnt/$1" dletter="${1^^}:" on
+  on=$(findmnt -n -o TARGET --target "$droot" 2>/dev/null | tail -n1)
+  if [[ $on == "$droot" ]]; then
+    probe df -B1 "$droot" >/dev/null 2>&1
+    case $? in
+      0)   err "$dletter is mounted at $droot, but '$DEST' is not there or cannot be read."; return 1 ;;
+      124) err "$dletter is slow to answer, so it was left alone. Try again later."; return 1 ;;
+    esac
+    no_copy_running || return 1
+    confirm "$dletter is mounted at $droot but returns errors. Unmount it and mount it again? [y/N]:" n || return 1
+    no_copy_running || return 1
+    $SUDO umount -l "$droot" 2>/dev/null || true
+  fi
+  info "Mounting $dletter at $droot ..."
+  $SUDO mkdir -p "$droot" 2>/dev/null || true
+  $SUDO mount -t drvfs "$dletter" "$droot" 2>/dev/null
 }
 
 check_environment_prereqs() {
@@ -421,17 +486,10 @@ check_environment_prereqs() {
   local dest_ok=1
   dest_ready || dest_ok=0
 
-  if ((!dest_ok)); then
-    if [[ $DEST =~ ^/mnt/([a-zA-Z])(/.*)?$ ]]; then
-      local dletter="${BASH_REMATCH[1]^^}:" droot="/mnt/${BASH_REMATCH[1]}"
-      warn "Destination '$DEST' is inaccessible or disconnected. Attempting auto-remount of $dletter ..."
-      $SUDO umount -l "$droot" 2>/dev/null || true
-      $SUDO mkdir -p "$droot" 2>/dev/null || true
-      $SUDO mount -t drvfs "$dletter" "$droot" 2>/dev/null || true
-      if dest_ready; then
-        ok "Destination '$DEST' ($dletter) successfully remounted."
-        dest_ok=1
-      fi
+  if ((!dest_ok)) && [[ $DEST =~ ^/mnt/([a-zA-Z])(/.*)?$ ]]; then
+    if remount_dest "${BASH_REMATCH[1]}" && dest_ready; then
+      ok "Destination '$DEST' is mounted again."
+      dest_ok=1
     fi
   fi
 
@@ -507,14 +565,17 @@ show_environment_card() {
       dev_line=$(awk -v m="$SRC" '$2 == m {print $1 " (" $3 ")"}' /proc/mounts 2>/dev/null)
       src_detail="${dev_line:-fuse.vmfs6}"
       ;;
-    STALE)
-      if [[ ${EUID:-$(id -u)} -ne 0 && -z $SUDO ]]; then
-        src_st="${YL}${B}MOUNTED (ROOT ONLY)${R}"
-        src_detail="Accessible via sudo only (rerun with sudo)"
-      else
-        src_st="${RD}${B}BROKEN / STALE MOUNT${R}"
-        src_detail="Transport endpoint not connected (auto-remount on next action)"
-      fi
+    BUSY)
+      src_st="${YL}${B}MOUNTED, BUSY OR SLOW${R}"
+      src_detail="No answer in ${PROBE_TIMEOUT}s. A copy may be running."
+      ;;
+    DENIED)
+      src_st="${YL}${B}MOUNTED (ROOT ONLY)${R}"
+      src_detail="Run this script with sudo to read it"
+      ;;
+    STALE|EMPTY)
+      src_st="${RD}${B}MOUNTED, NOT READABLE${R}"
+      src_detail="Asks before it is unmounted and mounted again"
       ;;
     *)
       if [[ -d $SRC ]] && [[ -n $(probe $SUDO ls -A "$SRC" 2>/dev/null) ]]; then

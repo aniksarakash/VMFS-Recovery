@@ -82,10 +82,9 @@ info() { printf '  %s\n' "$*"; }
 hdr()  { printf '\n%s== %s%s\n' "$CY$B" "$*" "$R"; }
 hr()   { printf '  %s\n' "${DIM}────────────────────────────────────────────────────────────────────────${R}"; }
 
-# A FUSE mount stays listed in /proc/mounts after its daemon dies or its backing
-# disk is re-enumerated, but every read then fails with ENOTCONN. Being listed
-# is therefore not evidence the source is readable, and the probe needs a time
-# limit because a wedged daemon blocks in the kernel indefinitely.
+# A FUSE mount stays listed in /proc/mounts after its daemon dies or its disk is
+# re-enumerated, so being listed does not mean it can be read. No answer in time
+# is not a fault: vmfs6-fuse is slow while a copy reads from it.
 PROBE_TIMEOUT=8
 probe() {
   if command -v timeout >/dev/null 2>&1; then timeout "$PROBE_TIMEOUT" "$@"; else "$@"; fi
@@ -93,8 +92,9 @@ probe() {
 src_is_mounted() {
   awk -v want="$1" '$2 == want { hit = 1 } END { exit !hit }' /proc/mounts 2>/dev/null
 }
-src_readable() {
+src_state() {   # LIVE, BUSY (no answer in time) or UNREADABLE
   probe ls -1 -- "$1" >/dev/null 2>&1
+  case $? in 0) echo LIVE ;; 1|2) echo UNREADABLE ;; *) echo BUSY ;; esac
 }
 
 return_or_exit() {
@@ -202,11 +202,11 @@ show_target_card() {
 
   local src_st="${RD}UNMOUNTED / OFFLINE${R}"
   if src_is_mounted "$SRC"; then
-    if src_readable "$SRC"; then
-      src_st="${GR}${B}LIVE FUSE MOUNT${R}"
-    else
-      src_st="${RD}${B}STALE MOUNT (ENOTCONN)${R}"
-    fi
+    case $(src_state "$SRC") in
+      LIVE) src_st="${GR}${B}LIVE FUSE MOUNT${R}" ;;
+      BUSY) src_st="${YL}${B}MOUNTED, BUSY OR SLOW${R}" ;;
+      *)    src_st="${RD}${B}MOUNTED, NOT READABLE${R}" ;;
+    esac
   elif [[ -d $SRC ]] && [[ -n $(probe ls -A "$SRC" 2>/dev/null) ]]; then
     src_st="${YL}${B}READABLE DIRECTORY${R}"
   fi
