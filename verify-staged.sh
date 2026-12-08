@@ -249,7 +249,7 @@ show_main_menu() {
   printf '  %s│%s  %s[3]%s  💾 Audit ESXi Host Resource Budget & Sizing Constraints%s           %s│%s\n' "$BD" "$R" "$CY$B" "$R" "$R" "$BD" "$R"
   printf '  %s│%s  %s[4]%s  📜 Inspect ddrescue Mapfiles & Sector Integrity Logs%s                %s│%s\n' "$BD" "$R" "$CY$B" "$R" "$R" "$BD" "$R"
   printf '  %s│%s  %s[5]%s  🗂️ View VM Descriptors & Image Sizes%s                                %s│%s\n' "$BD" "$R" "$CY$B" "$R" "$R" "$BD" "$R"
-  printf '  %s│%s  %s[6]%s  🧹 Scan for Dirty / Temporary Files %s(*.lck, *.vmem, *.vswp)%s         %s│%s\n' "$BD" "$R" "$CY$B" "$R" "$DIM" "$R" "$BD" "$R"
+  printf '  %s│%s  %s[6]%s  🧹 Scan for Lock Files & Saved Memory %s(*.lck, *.vmem, *.vmss)%s       %s│%s\n' "$BD" "$R" "$CY$B" "$R" "$DIM" "$R" "$BD" "$R"
   printf '  %s│%s  %s[7]%s  ⚙️  Configure Verification Constraints %s(Host RAM, Limits)%s           %s│%s\n' "$BD" "$R" "$CY$B" "$R" "$DIM" "$R" "$BD" "$R"
   printf '  %s│%s  %s[Q]%s  🚪 Exit%s                                                                %s│%s\n' "$BD" "$R" "$CY$B" "$R" "$R" "$BD" "$R"
   printf '  %s└────────────────────────────────────────────────────────────────────────┘%s\n' "$BD" "$R"

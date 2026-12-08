@@ -77,6 +77,8 @@ old_copy nomap; mv "$map" "$tmp/outside.map"; HOME="$tmp" run nomap
 check "a map in the home folder is ignored, and the image kept" '(( rc == 1 )) && kept && ! aside "*" && [[ ! -e $map ]]'
 run nomap --adopt-map "$tmp/outside.map"
 check "--adopt-map takes a map from outside" '(( rc == 0 )) && kept && [[ -s $map && -s $map.id && -s $tmp/outside.map ]]'
+printf '# Command line: ddrescue a b c\n0x00000000  0x00200000  +\n' > "$tmp/stray.map"; run stray --adopt-map "$tmp/stray.map"
+check "a map that fits no image is named" '(( rc == 0 )) && said "stray.map was not used"'
 old_copy nomap2; rm "$map"; answer nomap2 $'y
 y'
 check "an image without a map is moved aside after a yes" '(( rc == 0 )) && ! kept && aside vm-flat.vmdk'

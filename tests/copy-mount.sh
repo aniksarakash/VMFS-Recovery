@@ -11,6 +11,12 @@ printf '#!/usr/bin/env bash\nrm -f "%s/unmounted"; touch "%s/remounted"\n' "$tmp
 printf '#!/usr/bin/env bash\necho "NAME=\\"sdz1\\" SIZE=\\"1000\\" FSTYPE=\\"VMFS_volume_member\\" TYPE=\\"part\\""\n' > "$bin/lsblk"
 printf '#!/usr/bin/env bash\nexit 1\n' > "$bin/mount"
 
+sed -i '2i [[ $* == *PKNAME* ]] && { echo sdz; exit; }' "$bin/lsblk"
+printf '#!/usr/bin/env bash\n[[ $1 == --setro ]] && echo "$2" >> "%s/setro"\necho "${RO:-1}"\n' "$tmp" > "$bin/blockdev"
+real_readlink=$(command -v readlink)
+printf '#!/usr/bin/env bash\n[[ $2 == /sys/* ]] && { echo "/sys/${BUS:-usb1}/sdz"; exit; }\nexec "%s" "$@"\n' "$real_readlink" > "$bin/readlink"
+chmod +x "$bin/blockdev" "$bin/readlink"
+
 fresh() { rm -f "$tmp"/unmount* "$tmp/remounted"; [[ -n $daemon ]] && kill "$daemon" 2>/dev/null; start_daemon; sleep 0.3; }
 untouched() { [[ ! -e $tmp/unmounts ]] && kill -0 "$daemon" 2>/dev/null; }
 
@@ -38,7 +44,15 @@ for how in gone empty; do
   check "$how: after a yes it is unmounted, mounted again and copied" \
     '(( rc == 0 )) && [[ -s $tmp/unmounts ]] && ! kill -0 "$daemon" 2>/dev/null && said "vm copied"'
 done
+check "the disk and its partition are set read-only before the mount" '[[ $(sort -u "$tmp/setro" | xargs) == "/dev/sdz /dev/sdz1" ]]'
+fresh; touch "$tmp/unmounted"; RO=0 run writable
+check "a disk that stays writable is reported" '(( rc == 0 )) && said "/dev/sdz could not be set read-only"'
+fresh; rm "$tmp/setro"; touch "$tmp/unmounted"; BUS=pci0 run internal
+check "only the partition is set read-only when the disk is not USB" '[[ $(sort -u "$tmp/setro") == /dev/sdz1 ]]'
 
+printf '#!/usr/bin/env bash\necho "$*" >> "%s/mounts"; exit 1\n' "$tmp" > "$bin/mount"
+fresh; DEST_ON=/ PS_LIST="81 81 rsync rsync a b" run drive --dest /mnt/z/none
+check "a missing drive is not mounted over a running copy" '(( rc == 1 )) && [[ ! -e $tmp/mounts ]]'
 fresh; DEST_ON=/mnt/z run drive --dest /mnt/z/none
 check "a missing folder does not unmount a working drive" '(( rc == 1 )) && untouched && said "is mounted at /mnt/z"'
 fresh; DEST_ON=/mnt/z DF_RC=1 run drive --dest /mnt/z/none

@@ -262,7 +262,7 @@ running_copies() {
 no_copy_running() {   # false, with a message, while any copy may be running
   local copies; copies=$(running_copies)
   [[ -z $copies ]] && return 0
-  err "A copy may be running: ${copies//$'\n'/, }. Nothing was unmounted."
+  err "A copy may be running: ${copies//$'\n'/, }. No mount was changed."
   info "    Let it finish, or stop it in its own window. Close a copier that only shows its menu."
   return 1
 }
@@ -340,8 +340,22 @@ clear_stale_mount() {
   [[ $(mount_state "$p") == FREE ]]
 }
 
+# The same step as in vmfs-attach.ps1: ordinary writes to the source are refused.
+# The whole disk only if it is a USB disk, because others may hold a running system.
+protect_source() {
+  local disk d
+  disk=$($SUDO lsblk -n -d -o PKNAME "$1" 2>/dev/null)
+  [[ $(readlink -f "/sys/class/block/$disk") == */usb[0-9]* ]] || disk=''
+  for d in ${disk:+"/dev/$disk"} "$1"; do
+    $SUDO blockdev --setro "$d" 2>/dev/null
+    [[ $($SUDO blockdev --getro "$d" 2>/dev/null) == 1 ]] \
+      || warn "$d could not be set read-only. vmfs6-fuse still opens it read-only, but nothing stops another command."
+  done
+}
+
 mount_vmfs_source() {
   local dev=$1 p=$2 out i line
+  protect_source "$dev"
   $SUDO mkdir -p -- "$p" 2>/dev/null || true
   out=$($SUDO vmfs6-fuse "$dev" "$p" 2>&1)
   for ((i = 0; i < 20; i++)); do
@@ -462,7 +476,10 @@ dest_ready() {
 remount_dest() {   # $1 = drive letter as in /mnt/<letter>
   local droot="/mnt/$1" dletter="${1^^}:" on
   on=$(findmnt -n -o TARGET --target "$droot" 2>/dev/null | tail -n1)
-  if [[ $on == "$droot" ]]; then
+  # Another copy may use the plain folder that the drive would cover.
+  if [[ $on != "$droot" ]]; then
+    no_copy_running || return 1
+  else
     probe df -B1 "$droot" >/dev/null 2>&1
     case $? in
       0)   err "$dletter is mounted at $droot, but '$DEST' is not there or cannot be read."; return 1 ;;
@@ -1040,10 +1057,10 @@ prepare_image() {   # $1 source image  $2 destination image  $3 map  $4 size
   have=$($SUDO stat -c %s -- "$df" 2>/dev/null); have=${have:-0}
 
   cand=$(adopted_map "$df" "$mf")
-  for a in "${ADOPT[@]}"; do [[ $a -ef $mf ]] && vouched=1; done
+  for a in "${ADOPT[@]}"; do [[ $a -ef $mf ]] && { vouched=1; USED[$a]=1; }; done
   if ! $SUDO test -s "$mf"; then
     if [[ -n $cand ]]; then
-      from=$cand; vouched=1
+      from=$cand; vouched=1; USED[$cand]=1
     elif ((have == 0)); then
       write_identity "$mf" "$now"; return
     else
@@ -1255,7 +1272,7 @@ unlock_dest() { exec {LOCK_FD}<&-; }
 execute_copy() {
   local count=0
   local DONE=() LOSSY=() FAILED=() BIG=()
-  local -A REFUSED=()
+  local -A REFUSED=() USED=()
   local SOURCE_UUID='' ASIDE=0
 
   if ((RESTART && !USE_DDRESCUE)); then
@@ -1341,6 +1358,11 @@ execute_copy() {
       info "    Use ddrescue and the same --big-mb as before, or move the image and $mapf away."
       REFUSED[$name]=1
     done < <($SUDO find "$SRC/$name" -maxdepth 1 -type f -name '*.vmdk' -print0 2>/dev/null)
+  done
+  for f in "${ADOPT[@]}"; do
+    [[ -n ${USED[$f]:-} ]] && continue
+    warn "--adopt-map $f was not used: no selected image needs it, or none matches it."
+    info "    It has to name the image in its command line, or have the file name of the image's own map."
   done
 
   for i in "${SEL[@]}"; do
