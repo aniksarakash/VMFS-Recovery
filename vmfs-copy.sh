@@ -20,6 +20,10 @@
 #   ./vmfs-copy.sh --no-sudo                # already root / source readable
 #   ./vmfs-copy.sh --mapdir /mnt/d/.maps    # where ddrescue mapfiles live
 #   ./vmfs-copy.sh --menu                   # force interactive menu mode
+#   ./vmfs-copy.sh --allow-local-dest       # destination may be a Linux folder
+#   ./vmfs-copy.sh --refresh-vmx            # replace .vmx files you have edited
+#
+# Exit code: 0 copied, 1 something failed, 3 finished but some data was unreadable
 #===============================================================================
 
 set -uo pipefail
@@ -40,6 +44,8 @@ ASSUME_YES=0
 USE_DDRESCUE=1
 KEEP_LOGS=0                       # keep vmware-*.log files from source folder
 DRY_RUN=0
+ALLOW_LOCAL_DEST=0                # accept a destination on the Linux root filesystem
+REFRESH_VMX=0                     # replace staged .vmx files that were edited
 NO_SUDO=0                         # skip sudo (already root, or source is world-readable)
 FORCE_MENU=0
 BAR_W=38
@@ -48,7 +54,7 @@ SUDO="sudo"                       # ensure_sudo settles this once privileges are
 #------------------------------------------------------------------------------
 # Arg parsing
 #------------------------------------------------------------------------------
-usage() { sed -n '2,23p' "$0" | sed 's/^#\{1,\} \{0,1\}//'; exit 0; }
+usage() { sed -n '2,27p' "$0" | sed 's/^#\{1,\} \{0,1\}//'; exit 0; }
 
 ORIG_ARGS=("$@")
 
@@ -65,6 +71,8 @@ while (($#)); do
     --keep-logs)    KEEP_LOGS=1; shift ;;
     --dry-run|-n)   DRY_RUN=1; shift ;;
     --no-sudo)      NO_SUDO=1; shift ;;
+    --allow-local-dest) ALLOW_LOCAL_DEST=1; shift ;;
+    --refresh-vmx)  REFRESH_VMX=1; shift ;;
     --menu|-m)      FORCE_MENU=1; shift ;;
     -h|--help)      usage ;;
     *) echo "Unknown option: $1 (try --help)" >&2; exit 2 ;;
@@ -384,6 +392,20 @@ ensure_source_ready() {
   return 1
 }
 
+# When the destination drive drops off, /mnt/d is still there as an empty folder
+# on the Linux root filesystem. It lists and answers df like a drive would, so
+# ask which mount the path is really on.
+dest_is_mounted_drive() {
+  ((ALLOW_LOCAL_DEST)) && return 0
+  local on
+  on=$(findmnt -n -o TARGET --target "$DEST" 2>/dev/null | tail -n1)
+  [[ -n $on && $on != / ]]
+}
+
+dest_ready() {
+  $SUDO ls -d "$DEST" >/dev/null 2>&1 && df -B1 "$DEST" >/dev/null 2>&1 && dest_is_mounted_drive
+}
+
 check_environment_prereqs() {
   ensure_sudo || return 1
 
@@ -397,18 +419,16 @@ check_environment_prereqs() {
   fi
 
   local dest_ok=1
-  if ! $SUDO ls -d "$DEST" >/dev/null 2>&1 || ! df -B1 "$DEST" >/dev/null 2>&1; then
-    dest_ok=0
-  fi
+  dest_ready || dest_ok=0
 
   if ((!dest_ok)); then
     if [[ $DEST =~ ^/mnt/([a-zA-Z])(/.*)?$ ]]; then
-      local dletter="${BASH_REMATCH[1]^^}:"
+      local dletter="${BASH_REMATCH[1]^^}:" droot="/mnt/${BASH_REMATCH[1]}"
       warn "Destination '$DEST' is inaccessible or disconnected. Attempting auto-remount of $dletter ..."
-      $SUDO umount -l "$DEST" 2>/dev/null || true
-      $SUDO mkdir -p "$DEST" 2>/dev/null || true
-      $SUDO mount -t drvfs "$dletter" "$DEST" 2>/dev/null || true
-      if $SUDO ls -d "$DEST" >/dev/null 2>&1 && df -B1 "$DEST" >/dev/null 2>&1; then
+      $SUDO umount -l "$droot" 2>/dev/null || true
+      $SUDO mkdir -p "$droot" 2>/dev/null || true
+      $SUDO mount -t drvfs "$dletter" "$droot" 2>/dev/null || true
+      if dest_ready; then
         ok "Destination '$DEST' ($dletter) successfully remounted."
         dest_ok=1
       fi
@@ -416,7 +436,10 @@ check_environment_prereqs() {
   fi
 
   if ((!dest_ok)); then
-    err "Destination '$DEST' does not exist or is inaccessible. Mount it first: sudo mkdir -p $DEST && sudo mount -t drvfs D: $DEST"
+    err "Destination '$DEST' is missing, unreadable, or not on a mounted drive."
+    info "    Without the drive, the copy would go into the WSL virtual disk on C: and fill it."
+    info "    Reconnect the drive and mount it: sudo mkdir -p /mnt/d && sudo mount -t drvfs D: /mnt/d"
+    info "    To copy to this Linux filesystem on purpose, add --allow-local-dest."
     return 1
   fi
 
@@ -508,15 +531,7 @@ show_environment_card() {
 
   local d_free d_total d_used_pct
   d_free=$(df -B1 --output=avail "$DEST" 2>/dev/null | tail -1 | tr -d ' ')
-  if [[ -z $d_free || $d_free == 0 ]]; then
-    if [[ $DEST =~ ^/mnt/([a-zA-Z])(/.*)?$ ]] && ! df -B1 "$DEST" >/dev/null 2>&1; then
-      local dletter="${BASH_REMATCH[1]^^}:"
-      $SUDO umount -l "$DEST" 2>/dev/null || true
-      $SUDO mkdir -p "$DEST" 2>/dev/null || true
-      $SUDO mount -t drvfs "$dletter" "$DEST" 2>/dev/null || true
-      d_free=$(df -B1 --output=avail "$DEST" 2>/dev/null | tail -1 | tr -d ' ')
-    fi
-  fi
+  if ! dest_ready; then d_free=0; fi
   d_free=${d_free:-0}
   d_total=$(df -B1 --output=size "$DEST" 2>/dev/null | tail -1 | tr -d ' ')
   d_total=${d_total:-0}
@@ -603,6 +618,12 @@ folder_bytes_copyable() {
   fi | awk '{s+=$1} END{print s+0}'
 }
 
+# Space really used: ddrescue can leave a partly copied image sparse.
+folder_disk_bytes() {
+  [[ -d $1 ]] || { printf '0\n'; return; }
+  $SUDO find "$1" -type f -printf '%b\n' 2>/dev/null | awk '{s+=$1} END{printf "%.0f\n", s*512}'
+}
+
 NAMES=(); SIZES=(); NBIG=(); STATUS=()
 
 scan_datastore() {
@@ -652,7 +673,7 @@ scan_datastore() {
     if [[ -d "$DEST/$name" ]]; then
       dsz=$(folder_bytes_copyable "$DEST/$name")
       pct=$(awk -v d="$dsz" -v s="$sz" 'BEGIN{ if(s>0) printf "%d", d*100/s; else print 0 }')
-      if   ((pct >= 100)); then st="${GR}complete (100%)${R}"
+      if   ((pct >= 100)); then st="${GR}full size${R}"
       elif ((pct  >   0)); then st="${YL}partial ${pct}%${R}"
       else                      st="${DIM}empty${R}"
       fi
@@ -747,32 +768,25 @@ view_mapfiles() {
 
   printf '\n'
   printf '  %s┌──────────────────────────────────────────────┬─────────────┬───────────┬──────────────┐%s\n' "$CY" "$R"
-  printf '  %s│ %-44s │ %-11s │ %-9s │ %-12s │%s\n' "$CY" "MAPFILE / DISK IMAGE" "RESCUED" "BAD AREAS" "STATUS" "$R"
+  printf '  %s│ %-44s │ %-11s │ %-9s │ %-12s │%s\n' "$CY" "MAPFILE / DISK IMAGE" "READ" "LOST" "STATUS" "$R"
   printf '  %s├──────────────────────────────────────────────┼─────────────┼───────────┼──────────────┤%s\n' "$CY" "$R"
 
   for m in "${maps[@]}"; do
-    local mbase high log bad st_str
+    local mbase good lost pending st_str lost_str
     mbase=$(basename "$m")
-    high=$(map_rescued_end "$m")
-    log="${m%.*}.ddrescue.log"
-    bad=0
-    if [[ -f $log ]]; then
-      bad=$(grep -oE 'bad areas:[[:space:]]*[0-9]+' "$log" 2>/dev/null | tail -1 | grep -oE '[0-9]+$' || echo 0)
+    read -r good lost pending < <(map_tally "$m" 0)
+    if ((pending > 0)); then st_str="${YL}Unfinished${R}"
+    elif ((lost > 0)); then  st_str="${RD}Data lost${R}"
+    else                     st_str="${GR}All read${R}"
     fi
-    if grep -q '^# Finished' "$m" 2>/dev/null; then
-      st_str="${GR}Finished${R}"
-    else
-      st_str="${YL}In Progress${R}"
-    fi
-
-    local bad_str="${GR}0${R}"
-    if ((bad > 0)); then bad_str="${RD}$bad${R}"; fi
+    lost_str="${GR}0${R}"
+    if ((lost > 0)); then lost_str="${RD}$(human "$lost")${R}"; fi
 
     printf '  %s│%s %-44.44s %s│%s %11s %s│%s %17b %s│%s %-20b %s│%s\n' \
-      "$CY" "$R" "$mbase" "$CY" "$R" "$(human "$high")" "$CY" "$bad_str" "$CY" "$st_str" "$CY" "$R"
+      "$CY" "$R" "$mbase" "$CY" "$R" "$(human "$good")" "$CY" "$lost_str" "$CY" "$st_str" "$CY" "$R"
   done
   printf '  %s└──────────────────────────────────────────────┴─────────────┴───────────┴──────────────┘%s\n' "$CY" "$R"
-  info "${DIM}Mapfiles guarantee zero duplicate reads: ddrescue resumes exactly where it stopped.${R}"
+  info "${DIM}ddrescue resumes from these maps. It does not re-read areas already marked as read.${R}"
 }
 
 run_verify_staged() {
@@ -783,7 +797,7 @@ run_verify_staged() {
     v_script="./verify-staged.sh"
   fi
   if [[ -f $v_script ]]; then
-    bash "$v_script" --dest "$DEST" --src "$SRC"
+    bash "$v_script" --dest "$DEST" --src "$SRC" --mapdir "$MAPDIR"
   else
     err "verify-staged.sh not found at '$v_script'."
   fi
@@ -864,6 +878,24 @@ map_rescued_end() {
   printf '%s\n' "$max"
 }
 
+# Adds up a mapfile: bytes read, bytes given up on, bytes not settled yet.
+# ddrescue exits 0 even when it finishes with bad sectors, and its "bad areas"
+# count leaves out blocks it has not trimmed or scraped, so only the map can say
+# whether an image is whole.
+map_tally() {   # $1 = mapfile  $2 = image size  -> "read lost pending"
+  local pos size st good=0 lost=0 pending=0
+  while read -r pos size st _; do
+    [[ $pos == 0x* && $size == 0x* ]] || continue
+    case $st in
+      +) good=$((good + size)) ;;
+      -) lost=$((lost + size)) ;;
+      *) pending=$((pending + size)) ;;
+    esac
+  done < <($SUDO grep -a '^0x' -- "$1" 2>/dev/null)
+  (( good + lost + pending < ${2:-0} )) && pending=$(( $2 - good - lost ))
+  printf '%s %s %s\n' "$good" "$lost" "$pending"
+}
+
 map_valid_for() {
   local need cur
   need=$(map_rescued_end "$1")
@@ -880,7 +912,8 @@ adopt_mapfile() {
   local want=$1 sf=$2 df=$3 cand
   if [[ -s $want ]]; then
     map_valid_for "$want" "$df" && return 0
-    $SUDO mv -f "$want" "$want.stale" 2>/dev/null || $SUDO rm -f "$want" 2>/dev/null
+    $SUDO mv -f "$want" "$want.stale-$(date +%Y%m%d-%H%M%S)" 2>/dev/null \
+      || { err "Could not set the old mapfile aside: $want"; return 1; }
   fi
   for cand in "$MAPDIR"/*.map "$MAPDIR"/*.mapfile "$MAPDIR"/*map.log \
               "${HOME:-/root}"/*.map "${HOME:-/root}"/*.mapfile "${HOME:-/root}"/*map.log \
@@ -901,8 +934,8 @@ adopt_mapfile() {
 
 copy_big() {
   local sf=$1 df=$2 mf=$3 total=$4 label=$5
-  local log="$MAPDIR/$(basename "$df").ddrescue.log"
-  adopt_mapfile "$mf" "$sf" "$df"
+  local log="${mf%.map}.ddrescue.log"
+  adopt_mapfile "$mf" "$sf" "$df" || return 1
   printf '    %sddrescue ->%s %s %s(%s)%s\n' "$CY" "$R" "$label" "$DIM" "$(human "$total")" "$R"
   printf '\033[?25l'
 
@@ -928,16 +961,29 @@ copy_big() {
 
   local summary
   summary=$(tr '\r' '\n' <"$log" | grep -a 'rescued:' | tail -1 | sed 's/^[[:space:]]*//')
-  if ((rc == 0)); then
-    draw_bar 100 "complete"
-    printf '\n'
-    ok "${DIM}${summary}${R}"
-  else
+  if ((rc != 0)); then
     printf '\n'
     err "ddrescue exited $rc - log: $log"
     [[ -n $summary ]] && err "${DIM}${summary}${R}"
+    return 1
   fi
-  return $rc
+
+  local good lost pending
+  read -r good lost pending < <(map_tally "$mf" "$total")
+  if ((pending > 0)); then
+    printf '\n'
+    err "$label is not finished: $pending bytes are still unread. Run the copy again to continue."
+    return 1
+  fi
+  if ((lost > 0)); then
+    printf '\n'
+    warn "$label finished with $lost bytes that could not be read. Those areas are not valid data in the copy."
+    return 2
+  fi
+  draw_bar 100 "complete"
+  printf '\n'
+  ok "Every byte was read. ${DIM}${summary}${R}"
+  return 0
 }
 
 copy_rest() {
@@ -962,10 +1008,32 @@ copy_rest() {
   return "${rc:-1}"
 }
 
+# rsync reads [ ] * ? in an exclude as wildcards; a VM name may contain them.
+rsync_literal() { sed 's/[][*?]/\\&/g' <<<"$1"; }
+
+sizes_match() {   # $1 source folder  $2 copy  $3.. .vmx files left alone
+  local sd=$1 dd=$2 size path have k n=0 wrong=0; shift 2
+  while IFS=$'\t' read -r -d '' size path; do
+    case ${path##*/} in
+      *.vswp|*-ctk.vmdk) continue ;;
+      *.log) ((KEEP_LOGS)) || continue ;;
+    esac
+    for k in "$@"; do [[ $k == "$path" ]] && continue 2; done
+    n=$((n + 1))
+    have=$($SUDO stat -c %s -- "$dd/$path" 2>/dev/null || printf missing)
+    [[ $have == "$size" ]] && continue
+    err "$path: source has $size bytes, copy has $have"
+    wrong=1
+  done < <($SUDO find "$sd" -type f -printf '%s\t%P\0' 2>/dev/null)
+  ((n > 0)) || { err "No source files could be listed in $sd"; return 1; }
+  ((wrong)) && return 1
+  ok "File sizes match for all $n file(s). Contents were not compared."
+}
+
 # Execute copy for the given array of indices in SEL
 execute_copy() {
   local count=0
-  local DONE=() FAILED=()
+  local DONE=() LOSSY=() FAILED=()
 
   local SEL_BYTES=0
   printf '\n%s\n' "${B}Recovery Plan Summary:${R}"
@@ -973,18 +1041,22 @@ execute_copy() {
   for i in "${SEL[@]}"; do
     idx=$((i-1))
     printf '    %s*%s  %s %s(%s)%s\n' "$CY" "$R" "${NAMES[idx]}" "$DIM" "$(human "${SIZES[idx]}")" "$R"
-    SEL_BYTES=$((SEL_BYTES + SIZES[idx]))
+    # Bytes already staged do not need space again.
+    local todo=$((SIZES[idx] - $(folder_disk_bytes "$DEST/${NAMES[idx]}")))
+    ((todo > 0)) && SEL_BYTES=$((SEL_BYTES + todo))
   done
   hr
 
   local DEST_FREE
   DEST_FREE=$(df -B1 --output=avail "$DEST" 2>/dev/null | tail -1 | tr -d ' ')
   DEST_FREE=${DEST_FREE:-0}
-  info "Total to copy: ${B}$(human "$SEL_BYTES")${R}   Free at destination: ${B}$(human "$DEST_FREE")${R}"
+  info "Still to copy: ${B}$(human "$SEL_BYTES")${R}   Free at destination: ${B}$(human "$DEST_FREE")${R}"
 
   if ((SEL_BYTES > DEST_FREE)); then
     err "Not enough free space on destination - need $(human $((SEL_BYTES - DEST_FREE))) more."
-    if ! ((ASSUME_YES)); then
+    if ((ASSUME_YES)); then
+      return 1
+    else
       local f=""
       read -r -p "  Continue anyway? [y/N]: " f
       [[ ${f:-} == [yY]* ]] || return 1
@@ -1012,10 +1084,14 @@ execute_copy() {
     printf '\n%s\n' "${B}[$count/${#SEL[@]}] Transferring VM: $name${R}"
     hr
 
+    if ! dest_ready; then
+      err "Destination '$DEST' is no longer on a mounted drive. Nothing was written for $name."
+      FAILED+=("$name"); continue
+    fi
     local sdir="$SRC/$name"; local ddir="$DEST/$name"
     $SUDO mkdir -p "$ddir" || { err "mkdir failed: $ddir"; FAILED+=("$name"); continue; }
 
-    local BIG=(); local folder_rc=0
+    local BIG=() KEEP=(); local folder_rc=0 folder_lossy=0
     if ((USE_DDRESCUE)); then
       while IFS= read -r -d '' f; do BIG+=("$f"); done < <(
         $SUDO find "$sdir" -maxdepth 1 -type f -name '*.vmdk' \
@@ -1032,43 +1108,49 @@ execute_copy() {
         local fname; fname=$(basename "$f")
         local total; total=$($SUDO stat -c %s "$f")
         local mapf="$MAPDIR/${name// /_}--${fname// /_}.map"
-        copy_big "$f" "$ddir/$fname" "$mapf" "$total" "$fname" || folder_rc=1
-        EXCL+=(--exclude="/$fname")
+        copy_big "$f" "$ddir/$fname" "$mapf" "$total" "$fname"
+        case $? in 0) ;; 2) folder_lossy=1 ;; *) folder_rc=1 ;; esac
+        EXCL+=(--exclude="/$(rsync_literal "$fname")")
       done
     else
       info "${DIM}No .vmdk images >= ${BIG_MB}MB - rsync handles the entire folder.${R}"
     fi
 
-    copy_rest "$sdir" "$ddir" "${EXCL[@]}" || folder_rc=1
-
-    # Verify apparent size
-    local s_b; s_b=$(folder_bytes_copyable "$sdir")
-    local d_b; d_b=$(folder_bytes_copyable "$ddir")
-    local vpct
-    vpct=$(awk -v d="$d_b" -v s="$s_b" 'BEGIN{ if(s>0) printf "%.1f", d*100/s; else print 0 }')
-    if awk -v p="$vpct" 'BEGIN{exit !(p >= 99.5)}'; then
-      ok "Integrity Check: $(human "$d_b") / $(human "$s_b") (${vpct}%)"
-    else
-      warn "Size delta detected: $(human "$d_b") / $(human "$s_b") (${vpct}%)"
-      warn "Review mapfiles and logs in $MAPDIR before importing."
+    # A staged .vmx is usually edited by hand before import. Do not undo that.
+    if ((!REFRESH_VMX)); then
+      while IFS= read -r -d '' f; do
+        local vmx; vmx=$(basename "$f")
+        [[ -s "$ddir/$vmx" ]] && ! $SUDO cmp -s -- "$f" "$ddir/$vmx" || continue
+        info "Keeping the staged $vmx, which differs from the source (--refresh-vmx replaces it)."
+        KEEP+=("$vmx"); EXCL+=(--exclude="/$(rsync_literal "$vmx")")
+      done < <($SUDO find "$sdir" -maxdepth 1 -type f -name '*.vmx' -print0 2>/dev/null)
     fi
 
-    if ((folder_rc)); then FAILED+=("$name"); else DONE+=("$name"); fi
+    copy_rest "$sdir" "$ddir" "${EXCL[@]}" || folder_rc=1
+
+    sizes_match "$sdir" "$ddir" "${KEEP[@]:-}" || folder_rc=1
+
+    if   ((folder_rc));    then FAILED+=("$name")
+    elif ((folder_lossy)); then LOSSY+=("$name")
+    else                        DONE+=("$name")
+    fi
   done
 
   # Summary
   printf '\n'; hr
   printf '%s\n' "${B}Recovery Run Summary:${R}"
-  for n in "${DONE[@]:-}";   do [[ -n $n ]] && ok "$n staged successfully"; done
-  for n in "${FAILED[@]:-}"; do [[ -n $n ]] && err "$n reported errors - see logs in $MAPDIR"; done
+  for n in "${DONE[@]:-}";   do [[ -n $n ]] && ok "$n copied: no read errors, file sizes match (contents not compared)"; done
+  for n in "${LOSSY[@]:-}";  do [[ -n $n ]] && warn "$n copied with unreadable areas - some of its data is lost"; done
+  for n in "${FAILED[@]:-}"; do [[ -n $n ]] && err "$n is not complete - see the messages above and the logs in $MAPDIR"; done
   hr
   info "ddrescue mapfiles are safely preserved in ${B}$MAPDIR${R}."
   info "Rerunning resumes cleanly without repeating finished bytes."
   info "Run ${CY}./verify-staged.sh${R} next to audit descriptors, MBR/GPT headers, and VM configuration."
   printf '\n'
 
-  ((${#FAILED[@]} == 0))
-  return $?
+  ((${#FAILED[@]})) && return 1
+  ((${#LOSSY[@]}))  && return 3
+  return 0
 }
 
 # Interactive selection prompt
