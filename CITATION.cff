@@ -4,8 +4,8 @@ title: "VMFS Recovery: copying VMware VMs from a VMFS6 disk with WSL2"
 abstract: >-
   Three scripts that copy VMware virtual machines from a VMFS6 datastore disk
   in a USB enclosure to an ordinary drive, using a Windows PC and WSL2.
-  vmfs-attach.ps1 takes the disk offline, sets it read-only, attaches it to WSL2
-  with usbipd-win and mounts it with vmfs6-fuse. vmfs-copy.sh copies each VM
+  vmfs-attach.ps1 takes the disk offline, asks Windows and WSL2 to set it
+  read-only, attaches it with usbipd-win and mounts it with vmfs6-fuse. vmfs-copy.sh copies each VM
   folder, large disk images with GNU ddrescue and the rest with rsync, and can
   continue an interrupted copy. verify-staged.sh checks file sizes, ddrescue
   maps, disk descriptors, snapshot links and VM settings of the copies without

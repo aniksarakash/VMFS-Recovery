@@ -6,10 +6,8 @@ This page is about the copy being interrupted. If the datastore itself was damag
 
 | What stopped | Is the copy so far usable? |
 |---|---|
-| WSL, the PC or the source drive, while the destination kept its power | Usually. Run the copier again and it continues from the map |
-| The destination drive lost power or was unplugged | Not proven. See [below](#the-destination-drive-lost-power) |
-
-If the PC lost power and the destination is powered by the PC, the second row applies.
+| Only WSL or the source drive | Usually. Run the copier again and it continues from the map |
+| The destination drive lost power or was unplugged, or Windows crashed or lost power | Not proven. See [below](#the-destination-drive-lost-power) |
 
 ## Continue the copy
 
@@ -22,7 +20,7 @@ If `/mnt/d` is no longer a mounted drive, the copier tries to mount it again and
 
 ## The destination drive lost power
 
-A drive or USB bridge can report data as written while it is still in its cache. After a power cut that data may be gone, although the map says it was copied.
+Data can still be in a cache, in Windows or in the drive, when it already counts as written. After a power cut or a Windows crash it may be gone, although the map says it was copied.
 
 **"bad areas: 0" and a matching file size do not prove this copy.** `ddrescue` does not read an area again once the map marks it as rescued. It would finish in a moment, report no bad areas, and leave the lost part as it is. `verify-staged.sh` has the same limit, because it reads the map and the sizes. `chkdsk` only checks the NTFS structures.
 

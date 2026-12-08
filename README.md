@@ -42,7 +42,7 @@ flowchart LR
 You need Windows with WSL2 and Ubuntu, [usbipd-win](https://github.com/dorssel/usbipd-win), and a drive with room for the full size of the virtual disks. In Ubuntu:
 
 ```bash
-sudo apt install vmfs6-tools gddrescue rsync
+sudo apt install vmfs6-tools gddrescue rsync python3
 ```
 
 1. In an administrator PowerShell, attach the disk and mount the datastore:
@@ -81,14 +81,14 @@ The attach script returns 0 or 1. [All options and codes](docs/options.md#exit-c
 
 ## What was tested
 
-**On real hardware, with an earlier version.** The screenshots show one recovery:
+**On real hardware, with earlier versions.** The screenshots show:
 
 | | |
 |---|---|
-| Source | 932 GB "Force MP 600" SSD, GPT with 5 partitions, VMFS6 datastore of 804 GB on `/dev/sde8` |
+| Source | 932 GB "Force MP 600" disk, GPT with 5 partitions, datastore partition of 804 GB at `/dev/sde8` |
 | Enclosure | USB `0bda:9210` in UAS mode, attached with usbipd-win 5.3.0 |
-| Destination | 298 GB Toshiba MQ01ABF032 hard disk on USB, formatted NTFS |
-| Copy | [One 90 GB VM listed as complete, a second at 44%](docs/img/copier-resume-throughput.png), no bad areas so far, 15 to 23 MB/s |
+| Destination | 298 GB Toshiba MQ01ABF032 disk on USB, formatted NTFS |
+| Copy | [One 90 GB VM listed as complete, a second at 44%](docs/img/copier-resume-throughput.png), no bad areas so far |
 
 **The current version, with tests only.** The [tests](tests) use small fake files and stub commands. They cover results for unreadable and unfinished images, resuming, mount handling, snapshot chains, and decisions in the attach script.
 

@@ -16,8 +16,10 @@ In Ubuntu:
 
 ```bash
 sudo apt update
-sudo apt install vmfs6-tools gddrescue rsync
+sudo apt install vmfs6-tools gddrescue rsync python3
 ```
+
+`python3` is used by `-Test` and `-Inspect` of the attach script.
 
 If PowerShell refuses to run the script, allow it for the current window only: `Set-ExecutionPolicy -Scope Process RemoteSigned`.
 

@@ -12,7 +12,7 @@ Enable SSH on the host, then copy the folder from WSL:
 scp -r "/mnt/d/VM" root@HOST:/vmfs/volumes/DATASTORE/
 ```
 
-If `scp` fails at once, try `scp -O`, which uses the older protocol. On the host:
+On the host:
 
 ```bash
 vim-cmd solo/registervm "/vmfs/volumes/DATASTORE/VM/VM.vmx"
@@ -25,7 +25,7 @@ Before the first start:
 - Connect the network adapter to an isolated port group. The old port group probably does not exist on this host.
 - Check the memory and CPU settings against the new host.
 
-When ESXi asks whether the VM was moved or copied, "moved" keeps its UUID and MAC address, and "copied" creates new ones. "Moved" suits a VM whose original will never run again, because a new MAC address can make the guest lose its static IP settings. Choose "copied" if the original may still run.
+When ESXi asks whether the VM was moved or copied, "moved" keeps its UUID and MAC address, and "copied" creates new ones. Broadcom warns that a new UUID and MAC address [can affect guest applications and backups](https://knowledge.broadcom.com/external/article/342208), so "moved" suits a VM whose original will never run again. Choose "copied" if the original may still run, or [if you do not know](https://knowledge.broadcom.com/external/article/320246).
 
 If the copier reported unreadable areas, expect damage inside the guest. Check its filesystems and restore affected files from a backup. Keep an untouched copy of the image before you let `chkdsk` or `fsck` change anything.
 
