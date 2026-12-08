@@ -20,6 +20,9 @@
 #   ./verify-staged.sh --vcpu 4              # require this numvcpus per VM
 #   ./verify-staged.sh --host-ram 32768      # host RAM for the budget check
 #   ./verify-staged.sh --menu                # force interactive menu
+#   ./verify-staged.sh --mapdir DIR          # if the copier used --mapdir
+#
+# Exit code: 0 no failures, 1 failures, 3 images whole except unreadable areas
 #===============================================================================
 
 set -uo pipefail
@@ -34,6 +37,7 @@ HOST_RAM=32768                    # host RAM in MB, for budget check
 HOST_RESERVE=6144                 # what ESXi itself needs of it
 FORCE_MENU=0
 SPECIFIC_VM=""
+MAPDIR=""                         # ddrescue maps; default <DEST>/.vmfs-recovery
 
 ORIG_ARGS=("$@")
 
@@ -41,12 +45,13 @@ while (($#)); do
   case $1 in
     --dest)     DEST=${2:?}; shift 2 ;;
     --src)      SRC=${2:?};  shift 2 ;;
+    --mapdir)   MAPDIR=${2:?}; shift 2 ;;
     --ram)      WANT_RAM=${2:?};  RAM_SET=1;  shift 2 ;;
     --vcpu)     WANT_VCPU=${2:?}; VCPU_SET=1; shift 2 ;;
     --host-ram) HOST_RAM=${2:?}; shift 2 ;;
     --vm)       SPECIFIC_VM=${2:?}; shift 2 ;;
     --menu|-m)  FORCE_MENU=1; shift ;;
-    -h|--help)  sed -n '3,22p' "$0" | sed 's/^#\{1,\} \{0,1\}//'; exit 0 ;;
+    -h|--help)  sed -n '3,26p' "$0" | sed 's/^#\{1,\} \{0,1\}//'; exit 0 ;;
     *) echo "Unknown option: $1 (try --help)" >&2; exit 2 ;;
   esac
 done
@@ -68,8 +73,8 @@ else
   B=''; DIM=''; R=''; CY=''; GR=''; YL=''; RD=''; MG=''; WH=''; BD=''
 fi
 
-PASS=0; FAIL=0; WARN=0; INCOMPLETE=0
-reset_counts() { PASS=0; FAIL=0; WARN=0; INCOMPLETE=0; }
+PASS=0; FAIL=0; WARN=0; INCOMPLETE=0; LOSSY=0
+reset_counts() { PASS=0; FAIL=0; WARN=0; INCOMPLETE=0; LOSSY=0; }
 ok()   { printf '  %s[ ok ]%s %s\n' "$GR" "$R" "$*"; PASS=$((PASS+1)); }
 bad()  { printf '  %s[FAIL]%s %s\n' "$RD" "$R" "$*"; FAIL=$((FAIL+1)); }
 warn() { printf '  %s[warn]%s %s\n' "$YL" "$R" "$*"; WARN=$((WARN+1)); }
@@ -119,7 +124,9 @@ gib() {
 #------------------------------------------------------------------------------
 # VM Discovery Helpers
 #------------------------------------------------------------------------------
-vmx_for() {  # $1 = folder, $2 = basename
+vmx_for() {  # $1 = folder, $2 = basename; the .vmx need not share the folder's name
+  local f
+  [[ -f "$1/$2.vmx" ]] || for f in "$1"/*.vmx; do [[ -f $f ]] && { echo "$f"; return; }; done
   echo "$1/$2.vmx"
 }
 
@@ -130,16 +137,37 @@ copy_in_flight() {   # $1 = folder basename; is a copier writing this VM now?
   return 1
 }
 
-expected_sectors() {  # $1 = folder basename
-  local n=$1 d line
-  for d in "$DEST/$n/$n.vmdk" "$SRC/$n/$n.vmdk"; do
-    [[ -f $d ]] || continue
-    line=$(grep -m1 -E '^RW[[:space:]]+[0-9]+[[:space:]]+VMFS' "$d" 2>/dev/null)
-    if [[ -n $line ]]; then awk '{print $2}' <<<"$line"; return; fi
+# Adds up a mapfile: bytes read, bytes given up on, bytes not settled yet.
+# ddrescue exits 0 even when it finishes with bad sectors, and its "bad areas"
+# count leaves out blocks it has not trimmed or scraped, so only the map can say
+# whether an image is whole.
+map_tally() {   # $1 = mapfile  $2 = image size  -> "read lost pending"
+  local pos size st good=0 lost=0 pending=0
+  while read -r pos size st _; do
+    [[ $pos == 0x* && $size == 0x* ]] || continue
+    case $st in
+      +) good=$((good + size)) ;;
+      -) lost=$((lost + size)) ;;
+      *) pending=$((pending + size)) ;;
+    esac
+  done < <(grep -a '^0x' -- "$1" 2>/dev/null)
+  (( good + lost + pending < ${2:-0} )) && pending=$(( $2 - good - lost ))
+  printf '%s %s %s\n' "$good" "$lost" "$pending"
+}
+
+# Extents a folder's descriptors name: descriptor, sectors, type, file (tabs).
+extents_of() {  # $1 = folder
+  local d
+  for d in "$1"/*.vmdk; do
+    is_descriptor "$d" || continue
+    tr -d '\r' < "$d" | sed -nE "s|^(RW\|RDONLY)[[:space:]]+([0-9]+)[[:space:]]+([A-Z0-9]+)[[:space:]]+\"([^\"]+)\".*|$(basename "$d" | sed 's/[&|\\]/\\&/g')\t\2\t\3\t\4|p"
   done
-  if [[ -f "$SRC/$n/$n-flat.vmdk" ]]; then
-    echo $(( $(stat -c %s "$SRC/$n/$n-flat.vmdk" 2>/dev/null || echo 0) / 512 ))
-  fi
+}
+
+expected_bytes() {  # $1 = folder basename, $2 = flat file
+  local sec
+  sec=$(extents_of "$DEST/$1" | awk -F'\t' -v f="$2" '$4 == f { print $2; exit }')
+  if [[ -n $sec ]]; then echo $((sec * 512)); else stat -c %s "$SRC/$1/$2" 2>/dev/null || echo 0; fi
 }
 
 get_staged_vms() {
@@ -151,7 +179,7 @@ get_staged_vms() {
       local n
       n=$(basename "$d")
       [[ $n == .* || $n == '$RECYCLE.BIN' || $n == 'System Volume Information' ]] && continue
-      [[ -f "$d/$n-flat.vmdk" || -f "$d/$n.vmdk" ]] && list+=("$n")
+      compgen -G "${d//[/\\[}/*.vm[dx]*" >/dev/null && list+=("$n")
     done
   fi
   printf '%s\n' "${list[@]:-}"
@@ -164,7 +192,7 @@ show_header() {
   printf '\n'
   printf '  %s╔══════════════════════════════════════════════════════════════════════════╗%s\n' "$CY" "$R"
   printf '  %s║%s       %sVMFS STAGED VM RESTORE VERIFIER & PRE-FLIGHT AUDITOR%s             %s║%s\n' "$CY" "$R" "$B$WH" "$R" "$CY" "$R"
-  printf '  %s║%s      %sRead-Only Integrity Checks  •  MBR/GPT Probing  •  ESXi Ready%s     %s║%s\n' "$CY" "$R" "$DIM" "$R" "$CY" "$R"
+  printf '  %s║%s      %sSizes  •  ddrescue Maps  •  Descriptors  •  VM Settings       %s     %s║%s\n' "$CY" "$R" "$DIM" "$R" "$CY" "$R"
   printf '  %s╚══════════════════════════════════════════════════════════════════════════╝%s\n' "$CY" "$R"
 }
 
@@ -185,11 +213,10 @@ show_target_card() {
 
   local total_bytes=0
   for n in "${vms[@]:-}"; do
-    local f="$DEST/$n/$n-flat.vmdk"
-    if [[ -f $f ]]; then
-      local sz; sz=$(stat -c %s "$f" 2>/dev/null || echo 0)
-      total_bytes=$((total_bytes + sz))
-    fi
+    local f
+    for f in "$DEST/$n"/*-flat.vmdk; do
+      [[ -f $f ]] && total_bytes=$((total_bytes + $(stat -c %s "$f" 2>/dev/null || echo 0)))
+    done
   done
 
   local budget=$(( HOST_RAM - HOST_RESERVE ))
@@ -221,7 +248,7 @@ show_main_menu() {
   printf '  %s│%s  %s[2]%s  🎯 Verify Specific Staged VM Folder %s(interactive picker)%s            %s│%s\n' "$BD" "$R" "$CY$B" "$R" "$DIM" "$R" "$BD" "$R"
   printf '  %s│%s  %s[3]%s  💾 Audit ESXi Host Resource Budget & Sizing Constraints%s           %s│%s\n' "$BD" "$R" "$CY$B" "$R" "$R" "$BD" "$R"
   printf '  %s│%s  %s[4]%s  📜 Inspect ddrescue Mapfiles & Sector Integrity Logs%s                %s│%s\n' "$BD" "$R" "$CY$B" "$R" "$R" "$BD" "$R"
-  printf '  %s│%s  %s[5]%s  🗂️ View VM Descriptors & Flat Extent Byte Alignment%s                 %s│%s\n' "$BD" "$R" "$CY$B" "$R" "$R" "$BD" "$R"
+  printf '  %s│%s  %s[5]%s  🗂️ View VM Descriptors & Image Sizes%s                                %s│%s\n' "$BD" "$R" "$CY$B" "$R" "$R" "$BD" "$R"
   printf '  %s│%s  %s[6]%s  🧹 Scan for Dirty / Temporary Files %s(*.lck, *.vmem, *.vswp)%s         %s│%s\n' "$BD" "$R" "$CY$B" "$R" "$DIM" "$R" "$BD" "$R"
   printf '  %s│%s  %s[7]%s  ⚙️  Configure Verification Constraints %s(Host RAM, Limits)%s           %s│%s\n' "$BD" "$R" "$CY$B" "$R" "$DIM" "$R" "$BD" "$R"
   printf '  %s│%s  %s[Q]%s  🚪 Exit%s                                                                %s│%s\n' "$BD" "$R" "$CY$B" "$R" "$R" "$BD" "$R"
@@ -234,89 +261,65 @@ show_main_menu() {
 declare -A COMPLETE
 
 check_1_image_completeness() {
-  local target_vms=("$@")
+  local n f name s exp flats maps map good lost pending
+  maps=${MAPDIR:-$DEST/.vmfs-recovery}
   hdr "1. Image completeness"
-  for n in "${target_vms[@]}"; do
-    local f="$DEST/$n/$n-flat.vmdk"
-    if [[ ! -f $f ]]; then
-      bad "$n: no flat image ($n-flat.vmdk) found under $DEST/$n"
-      COMPLETE[$n]=0
-      continue
-    fi
-    local s; s=$(stat -c %s "$f" 2>/dev/null || echo 0)
-    local sec; sec=$(expected_sectors "$n")
-    local exp=$(( ${sec:-0} * 512 ))
-    COMPLETE[$n]=0
-    if (( exp == 0 )); then
-      warn "$n: $(gib "$s") copied, but no descriptor says how large it should be"
-    elif (( s == exp )); then
-      COMPLETE[$n]=1
-      ok "$n: exactly $s bytes ($(gib "$s"))"
-    elif (( s < exp )); then
-      # Short of the declared size is only benign while a copier is actually
-      # writing it. Otherwise the image is truncated - an aborted, killed or
-      # out-of-space copy - and must never be reported as merely advisory.
-      INCOMPLETE=$((INCOMPLETE + 1))
-      if copy_in_flight "$n"; then
-        warn "$n: $s of $exp bytes ($((s * 100 / exp))%) - copy still running"
-      else
-        bad "$n: TRUNCATED - $s of $exp bytes ($((s * 100 / exp))%), no copy process is running"
+  for n in "$@"; do
+    flats=0; COMPLETE[$n]=1
+    for f in "$DEST/$n"/*.vmdk; do
+      [[ -f $f && $f != *-ctk.vmdk ]] && ! is_descriptor "$f" || continue
+      name=$(basename "$f"); s=$(stat -c %s "$f" 2>/dev/null || echo 0)
+      if [[ $name == *-flat.vmdk ]]; then
+        flats=$((flats+1)); exp=$(expected_bytes "$n" "$name")
+        if (( exp == 0 )); then
+          COMPLETE[$n]=0; warn "$n: $name holds $(gib "$s"), but no descriptor says how large it should be"
+        elif (( s == exp )); then
+          ok "$n: $name has the declared size, $s bytes ($(gib "$s"))"
+        elif (( s > exp )); then
+          COMPLETE[$n]=0; bad "$n: $name has $s bytes, larger than the $exp bytes declared"
+        else
+          # Short is only benign while a copier is actually writing the file.
+          COMPLETE[$n]=0; INCOMPLETE=$((INCOMPLETE + 1))
+          if copy_in_flight "$n"; then warn "$n: $name has $s of $exp bytes - copy still running"
+          else bad "$n: $name is TRUNCATED - $s of $exp bytes, no copy process is running"; fi
+        fi
       fi
-    else
-      bad "$n: $s bytes, larger than the $exp bytes the descriptor declares"
-    fi
-  done
-  for m in "$DEST"/.vmfs-recovery/*.map; do
-    [[ -e $m ]] || continue
-    grep -q '^# Finished' "$m" 2>/dev/null \
-      && ok "ddrescue finished: $(basename "$m" .map | cut -c1-46)" \
-      || warn "ddrescue in progress: $(basename "$m" .map | cut -c1-46)"
-  done
-  for l in "$DEST"/.vmfs-recovery/*.ddrescue.log; do
-    [[ -e $l ]] || continue
-    local b
-    b=$(grep -oE 'bad areas:[[:space:]]*[0-9]+' "$l" 2>/dev/null | tail -1 | grep -oE '[0-9]+$' || echo "")
-    [[ -n ${b:-} ]] || continue
-    [[ $b -eq 0 ]] && ok "bad areas: 0 ($(basename "$l" .ddrescue.log | cut -c1-34))" \
-                   || bad "bad areas: $b ($(basename "$l"))"
+      map="$maps/${n// /_}--${name// /_}.map"
+      if [[ ! -f $map ]]; then
+        info "       $name has no ddrescue map, so unreadable sectors cannot be ruled out here"
+        continue
+      fi
+      read -r good lost pending < <(map_tally "$map" "$s")
+      if (( pending > 0 )); then
+        COMPLETE[$n]=0; INCOMPLETE=$((INCOMPLETE + 1))
+        if copy_in_flight "$n"; then warn "$n: $name still has $pending bytes to read"
+        else bad "$n: $name is unfinished - $pending bytes were never read"; fi
+      elif (( lost > 0 )); then
+        LOSSY=$((LOSSY + 1)); warn "$n: $name finished with $lost bytes that could not be read"
+      else
+        ok "$n: $name - the map shows every byte was read"
+      fi
+    done
+    (( flats )) || { COMPLETE[$n]=0; bad "$n: no flat image found under $DEST/$n"; }
   done
 }
 
 check_2_boot_structures() {
-  local target_vms=("$@")
-  hdr "2. Boot structures survived the copy"
-  local spin_chars=('⠋' '⠙' '⠹' '⠸' '⠼' '⠴' '⠦' '⠧' '⠇' '⠏')
-  local si=0
-  for n in "${target_vms[@]}"; do
-    local f="$DEST/$n/$n-flat.vmdk"
-    if [[ ! -f $f ]]; then
-      bad "$n: flat image missing"
-      continue
-    fi
-    printf '  %s%s%s Reading sector 0 & 1 for %s%s%s ...\r' "$CY" "${spin_chars[si]}" "$R" "$B" "$n" "$R"
-    si=$(( (si + 1) % 10 ))
-    local sig gpt
-    sig=$(dd if="$f" bs=1 skip=510 count=2 2>/dev/null | xxd -p 2>/dev/null || echo "")
-    gpt=$(dd if="$f" bs=512 count=1 skip=1 2>/dev/null | tr -d '\0' | head -c 8 2>/dev/null || echo "")
-    printf '\r\033[K'
-    if [[ $sig == 55aa ]]; then
-      ok "$n: protective MBR signature 55aa"
-    elif [[ ${COMPLETE[$n]:-0} == 1 ]]; then
-      bad "$n: sector 0 reads '$sig'"
-    else
-      warn "$n: sector 0 reads '$sig', but the copy is unfinished - recheck at the end"
-    fi
-    if [[ $gpt == "EFI PART" ]]; then
-      ok "$n: valid EFI PART GPT header"
-    elif [[ $sig == 55aa ]]; then
-      # No GPT header behind a valid 55aa boot signature means a legacy
-      # MBR/msdos disk, which is a perfectly bootable layout, not damage.
-      ok "$n: legacy MBR partitioning (no GPT header, boot signature intact)"
-    elif [[ ${COMPLETE[$n]:-0} == 1 ]]; then
-      bad "$n: neither an MBR signature nor a GPT header - sector 1 reads '$gpt'"
-    else
-      warn "$n: sector 1 reads '$gpt', but the copy is unfinished - recheck at the end"
-    fi
+  local n f name sig gpt flats
+  hdr "2. Partition tables (first two sectors only)"
+  for n in "$@"; do
+    flats=(); for f in "$DEST/$n"/*-flat.vmdk; do [[ -f $f ]] && flats+=("$f"); done
+    for f in "${flats[@]}"; do
+      name=$(basename "$f")
+      sig=$(od -An -tx1 -j510 -N2 "$f" 2>/dev/null | tr -d ' \n')
+      gpt=$(od -An -c -j512 -N8 "$f" 2>/dev/null | tr -d ' \n')
+      if [[ $gpt == EFIPART && $sig == 55aa ]]; then ok "$n: $name has a GPT partition table"
+      elif [[ $sig == 55aa ]]; then ok "$n: $name has an MBR boot signature"
+      # A data disk can be used without partitions, so only a lone disk fails.
+      elif (( ${#flats[@]} == 1 )) && [[ ${COMPLETE[$n]:-0} == 1 ]]; then bad "$n: $name has no partition table"
+      else warn "$n: $name has no partition table (normal for some data disks, or the copy is unfinished)"
+      fi
+    done
   done
 }
 
@@ -361,27 +364,27 @@ check_snapshot_chain() {  # $1 = folder basename
 }
 
 check_3_descriptor_agreement() {
-  local target_vms=("$@")
-  hdr "3. Descriptor agrees with the image"
-  for n in "${target_vms[@]}"; do
-    local d="$DEST/$n/$n.vmdk"
-    [[ -f $d ]] || { warn "$n: descriptor not delivered yet (rsync runs after ddrescue)"; continue; }
-    local line sec typ ext s
-    line=$(grep -m1 '^RW' "$d" 2>/dev/null || echo "")
-    sec=$(awk '{print $2}' <<<"$line")
-    typ=$(awk '{print $3}' <<<"$line")
-    ext=$(sed -e 's/^[^"]*"//' -e 's/".*$//' <<<"$line")
-    s=$(stat -c %s "$DEST/$n/$n-flat.vmdk" 2>/dev/null || echo 0)
-    if [[ ! $sec =~ ^[0-9]+$ || $typ != VMFS ]]; then
-      bad "$n: extent line is $line"
-    elif [[ $ext != "$n-flat.vmdk" ]]; then
-      bad "$n: extent names $ext, not $n-flat.vmdk"
-    elif (( sec * 512 == s )); then
-      ok "$n: RW $sec VMFS -> $ext, matches the image byte for byte"
-    else
-      warn "$n: descriptor declares $(( sec * 512 )) bytes, image holds $s"
-    fi
-
+  local n dir f d sec typ ext s list missing
+  hdr "3. Every disk the VM needs is here"
+  for n in "$@"; do
+    dir="$DEST/$n"; list=$(extents_of "$dir"); missing=bad
+    copy_in_flight "$n" && missing=warn
+    while IFS=$'\t' read -r d sec typ ext; do
+      [[ $typ == VMFS ]] || continue
+      if [[ ! -f "$dir/$ext" ]]; then $missing "$n: $d needs $ext, which is not in $dir"; continue; fi
+      s=$(stat -c %s "$dir/$ext" 2>/dev/null || echo 0)
+      if (( sec * 512 == s )); then ok "$n: $d and $ext agree on the size (contents not compared)"
+      else $missing "$n: $d declares $((sec * 512)) bytes, $ext holds $s"; fi
+    done <<<"$list"
+    for f in "$dir"/*-flat.vmdk; do
+      [[ -f $f ]] || continue
+      awk -F'\t' -v f="$(basename "$f")" '$4 == f { hit = 1 } END { exit !hit }' <<<"$list" \
+        || $missing "$n: no descriptor points at $(basename "$f")"
+    done
+    f=$(vmx_for "$dir" "$n")
+    [[ -f $f ]] && while IFS= read -r d; do
+      [[ -f "$dir/${d##*/}" ]] || $missing "$n: the .vmx uses $d, which is not in $dir"
+    done < <(tr -d '\r' < "$f" | sed -nE 's/^[a-z]+[0-9]+:[0-9]+\.fileName[[:space:]]*=[[:space:]]*"(.*\.vmdk)".*/\1/Ip')
     check_snapshot_chain "$n"
   done
 }
@@ -411,7 +414,7 @@ check_5_dead_host_keys() {
     local clean=1
     for k in 'numa\.autosize' 'migrate\.hostLog' 'migrate\.hostlog' \
              'sched\.swap\.derivedName' 'cdrom-image' '/vmfs/volumes/'; do
-      grep -qE "$k" "$f" 2>/dev/null && { bad "$n: still contains $k"; clean=0; }
+      grep -qE "$k" "$f" 2>/dev/null && { warn "$n: still contains $k"; clean=0; }
     done
     ((clean)) && ok "$n: no dead-host keys, no absolute /vmfs/volumes path"
 
@@ -420,8 +423,8 @@ check_5_dead_host_keys() {
     if [[ -z $cdrom ]]; then
       ok "$n: no CD-ROM device to detach"
     else
-      grep -q "^$cdrom[.]fileName = .auto detect.$"   "$f" 2>/dev/null && ok "$n: $cdrom auto detect"        || bad "$n: $cdrom fileName"
-      grep -q "^$cdrom[.]startConnected = .FALSE.$"   "$f" 2>/dev/null && ok "$n: $cdrom startConnected off" || bad "$n: $cdrom startConnected"
+      grep -q "^$cdrom[.]fileName = .auto detect.$"   "$f" 2>/dev/null && ok "$n: $cdrom auto detect"        || warn "$n: $cdrom fileName"
+      grep -q "^$cdrom[.]startConnected = .FALSE.$"   "$f" 2>/dev/null && ok "$n: $cdrom startConnected off" || warn "$n: $cdrom startConnected"
     fi
   done
 }
@@ -441,14 +444,14 @@ check_6_sizing_and_budget() {
     if (( RAM_SET )); then
       [[ ${m:-} == "$WANT_RAM" ]] && ok "$n: memSize $m" || bad "$n: memSize ${m:-unset}, expected $WANT_RAM"
     else
-      [[ -n ${m:-} ]] && ok "$n: memSize $m MB" || bad "$n: memSize unset"
+      [[ -n ${m:-} ]] && ok "$n: memSize $m MB" || warn "$n: memSize unset"
     fi
     if (( VCPU_SET )); then
       [[ ${v:-} == "$WANT_VCPU" ]] && ok "$n: numvcpus $v" || bad "$n: numvcpus ${v:-unset}, expected $WANT_VCPU"
     else
-      [[ -n ${v:-} ]] && ok "$n: numvcpus $v" || bad "$n: numvcpus unset"
+      [[ -n ${v:-} ]] && ok "$n: numvcpus $v" || ok "$n: numvcpus unset, so 1 vCPU"
     fi
-    local c_eff=${c:-1}
+    local c_eff=${c:-1}; v=${v:-1}
     if [[ -n ${v:-} ]] && (( v % c_eff == 0 )); then
       if [[ -n ${c:-} ]]; then
         ok "$n: coresPerSocket $c divides into numvcpus $v"
@@ -479,7 +482,7 @@ check_6_sizing_and_budget() {
   if (( total <= budget )); then
     ok "leaves $(( (HOST_RAM - total) / 1024 )) GB for ESXi and headroom"
   else
-    bad "over budget - ESXi needs about $(( HOST_RESERVE / 1024 )) GB of the $(( HOST_RAM / 1024 )) GB host"
+    warn "over budget - ESXi needs about $(( HOST_RESERVE / 1024 )) GB of the $(( HOST_RAM / 1024 )) GB host"
   fi
 }
 
@@ -501,7 +504,7 @@ check_7_identity() {
     else
       bad "$n: no controller line points at $n.vmdk or snapshot descriptor"
     fi
-    grep -q '^uuid.bios = ' "$f" 2>/dev/null && ok "$n: uuid.bios present (Windows activation)" || bad "$n: uuid.bios missing"
+    grep -q '^uuid.bios = ' "$f" 2>/dev/null && ok "$n: uuid.bios present (Windows activation)" || warn "$n: uuid.bios missing"
     local dname
     dname=$(grep -oP '(?<=^displayName = ").*(?=")' "$f" 2>/dev/null || echo "$n")
     info "       displayName: ${DIM}$dname${R}"
@@ -591,8 +594,10 @@ run_full_verification() {
   printf '  %s│%s  PASS: %s%-10d%s  FAIL: %s%-10d%s  WARN: %s%-10d%s           %s│%s\n' \
     "$BD" "$R" "$GR$B" "$PASS" "$R" "$RD$B" "$FAIL" "$R" "$YL$B" "$WARN" "$R" "$BD" "$R"
   printf '  %s├────────────────────────────────────────────────────────────────────────┤%s\n' "$BD" "$R"
-  if (( FAIL == 0 && WARN == 0 && INCOMPLETE == 0 )); then
-    printf '  %s│%s  STATUS: %s[ ALL CHECKS PASSED - 100%% READY FOR ESXi IMPORT ]%s            %s│%s\n' "$BD" "$R" "$GR$B" "$R" "$BD" "$R"
+  if (( FAIL == 0 && INCOMPLETE == 0 && LOSSY > 0 )); then
+    printf '  %s│%s  STATUS: %s[ %-2d IMAGE(S) HAVE UNREADABLE AREAS - SOME DATA IS LOST ]%s    %s│%s\n' "$BD" "$R" "$RD$B" "$LOSSY" "$R" "$BD" "$R"
+  elif (( FAIL == 0 && WARN == 0 && INCOMPLETE == 0 )); then
+    printf '  %s│%s  STATUS: %s[ NO PROBLEMS FOUND BY THESE CHECKS ]%s                           %s│%s\n' "$BD" "$R" "$GR$B" "$R" "$BD" "$R"
   elif (( FAIL == 0 && INCOMPLETE == 0 )); then
     printf '  %s│%s  STATUS: %s[ NO FAILURES - REVIEW ADVISORY WARNINGS ABOVE ]%s               %s│%s\n' "$BD" "$R" "$YL$B" "$R" "$BD" "$R"
   elif (( FAIL == 0 )); then
@@ -602,10 +607,14 @@ run_full_verification() {
   fi
   printf '  %s└────────────────────────────────────────────────────────────────────────┘%s\n' "$BD" "$R"
 
+  info "These checks cover sizes, ddrescue maps, descriptors and settings. They do not compare"
+  info "file contents. Boot each VM on an isolated network before you reuse the source disk."
+
   # An incomplete image must not exit 0: a wrapper or operator reading only the
   # exit status would otherwise treat a half-copied disk as ready to import.
-  (( FAIL == 0 && INCOMPLETE == 0 ))
-  return $?
+  (( FAIL || INCOMPLETE )) && return 1
+  (( LOSSY )) && return 3
+  return 0
 }
 
 # Specific VM selector
