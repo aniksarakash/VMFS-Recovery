@@ -843,7 +843,8 @@ view_mapfiles() {
     local mbase good lost pending st_str lost_str
     mbase=$(basename "$m")
     read -r good lost pending < <(map_tally "$m" 0)
-    if ((pending > 0)); then st_str="${YL}Unfinished${R}"
+    if ((good + lost + pending == 0)); then st_str="${YL}Not readable${R}"
+    elif ((pending > 0)); then st_str="${YL}Unfinished${R}"
     elif ((lost > 0)); then  st_str="${RD}Data lost${R}"
     else                     st_str="${GR}All read${R}"
     fi
@@ -1171,6 +1172,8 @@ copy_big() {
   fi
   if ((lost > 0)); then
     printf '\n'
+    # ddrescue leaves the file short when the end of the disk is unreadable.
+    $SUDO truncate -s ">$total" -- "$df"
     warn "$label finished with $lost bytes that could not be read. Those areas are not valid data in the copy."
     return 2
   fi

@@ -12,6 +12,9 @@ LAST_BLOCK=- run lost
 check "unreadable sectors are not a clean copy" '(( rc == 3 )) && ! said "\[ ok \].*(successfully|vm copied)"'
 check "the lost bytes are counted" 'said "finished with 524288 bytes that could not be read"'
 
+LAST_BLOCK=- SHORT=1572864 run tail
+check "an unreadable end still gives an image of full size" '(( rc == 3 )) && (( $(stat -c %s "$dest/vm/vm-flat.vmdk") == 2097152 ))'
+
 LAST_BLOCK='*' run pending
 check "a full-size image with blocks still to read fails" '(( rc == 1 )) && said "524288 bytes are still unread"'
 

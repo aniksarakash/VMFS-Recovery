@@ -7,7 +7,7 @@
 # about to import is actually importable.
 #
 # Run inside WSL2, after vmfs-copy.sh. Safe to run while a copy is in progress -
-# an unfinished image is reported as a warning, not a failure.
+# an unfinished image is then a warning, but the exit code is still 1.
 #
 # Every VM folder holding a -flat.vmdk is checked. The expected image size comes
 # from that VM's own descriptor extent line, so folders of different sizes are
@@ -78,6 +78,7 @@ reset_counts() { PASS=0; FAIL=0; WARN=0; INCOMPLETE=0; LOSSY=0; }
 ok()   { printf '  %s[ ok ]%s %s\n' "$GR" "$R" "$*"; PASS=$((PASS+1)); }
 bad()  { printf '  %s[FAIL]%s %s\n' "$RD" "$R" "$*"; FAIL=$((FAIL+1)); }
 warn() { printf '  %s[warn]%s %s\n' "$YL" "$R" "$*"; WARN=$((WARN+1)); }
+not_yet() { warn "$* - copy still running"; INCOMPLETE=$((INCOMPLETE+1)); }
 info() { printf '  %s\n' "$*"; }
 hdr()  { printf '\n%s== %s%s\n' "$CY$B" "$*" "$R"; }
 hr()   { printf '  %s\n' "${DIM}────────────────────────────────────────────────────────────────────────${R}"; }
@@ -132,9 +133,7 @@ vmx_for() {  # $1 = folder, $2 = basename; the .vmx need not share the folder's 
 
 copy_in_flight() {   # $1 = folder basename; is a copier writing this VM now?
   command -v pgrep >/dev/null 2>&1 || return 1
-  pgrep -f "ddrescue.*$1" >/dev/null 2>&1 && return 0
-  pgrep -f "rsync.*$1"    >/dev/null 2>&1 && return 0
-  return 1
+  [[ $(pgrep -af '(^|/| )(ddrescue|rsync) ' 2>/dev/null) == *"/$1/"* ]]
 }
 
 # Adds up a mapfile: bytes read, bytes given up on, bytes not settled yet.
@@ -179,6 +178,7 @@ get_staged_vms() {
       local n
       n=$(basename "$d")
       [[ $n == .* || $n == '$RECYCLE.BIN' || $n == 'System Volume Information' ]] && continue
+      [[ -n $MAPDIR && $d -ef $MAPDIR ]] && continue
       compgen -G "${d//[/\\[}/*.vm[dx]*" >/dev/null && list+=("$n")
     done
   fi
@@ -294,6 +294,8 @@ check_1_image_completeness() {
         COMPLETE[$n]=0; INCOMPLETE=$((INCOMPLETE + 1))
         if copy_in_flight "$n"; then warn "$n: $name still has $pending bytes to read"
         else bad "$n: $name is unfinished - $pending bytes were never read"; fi
+      elif (( good + lost > s )); then
+        COMPLETE[$n]=0; bad "$n: $name holds $s bytes, but its map covers $((good + lost)) - the file was cut short, or the map is not its own"
       elif (( lost > 0 )); then
         LOSSY=$((LOSSY + 1)); warn "$n: $name finished with $lost bytes that could not be read"
       else
@@ -337,7 +339,7 @@ desc_value() {  # $1 = descriptor, $2 = key
 # chain has to be there, and each link has to match the parent it was made from.
 check_snapshot_chain() {  # $1 = folder basename
   local n=$1 dir="$DEST/$1" d name hint parent want have ext links=0 broken=0 missing=bad
-  copy_in_flight "$n" && missing=warn
+  copy_in_flight "$n" && missing=not_yet
   for d in "$dir"/*.vmdk; do
     is_descriptor "$d" || continue
     hint=$(desc_value "$d" parentFileNameHint)
@@ -368,7 +370,7 @@ check_3_descriptor_agreement() {
   hdr "3. Every disk the VM needs is here"
   for n in "$@"; do
     dir="$DEST/$n"; list=$(extents_of "$dir"); missing=bad
-    copy_in_flight "$n" && missing=warn
+    copy_in_flight "$n" && missing=not_yet
     while IFS=$'\t' read -r d sec typ ext; do
       [[ $typ == VMFS ]] || continue
       if [[ ! -f "$dir/$ext" ]]; then $missing "$n: $d needs $ext, which is not in $dir"; continue; fi
@@ -396,11 +398,11 @@ check_4_vmx_structure() {
     local f; f=$(vmx_for "$DEST/$n" "$n")
     [[ -f $f ]] || { bad "$n: no vmx at $f"; continue; }
     local dup cr mal
-    dup=$(sed 's/[[:space:]]*=.*//' "$f" | grep -v '^$' | sort | uniq -d)
+    dup=$(sed 's/[[:space:]]*=.*//' "$f" | grep -vE '^(#|$)' | sort | uniq -d)
     [[ -z $dup ]] && ok "$n: no duplicate keys" || bad "$n: duplicate keys: $(echo $dup)"
     cr=$(tr -cd '\r' < "$f" | wc -c)
     [[ $cr -eq 0 ]] && ok "$n: LF endings, no CR" || bad "$n: $cr CR bytes - ESXi wants LF"
-    mal=$(grep -vE '^\.?[A-Za-z_][A-Za-z0-9_.:]*[[:space:]]*=[[:space:]]*".*"$|^$' "$f" 2>/dev/null || true)
+    mal=$(grep -vE '^[^[:space:]="#][^[:space:]="]*[[:space:]]*=[[:space:]]*".*"[[:space:]]*$|^[[:space:]]*(#.*)?$' "$f" 2>/dev/null || true)
     [[ -z $mal ]] && ok "$n: every line parses as key = \"value\"" || bad "$n: malformed -> $mal"
   done
 }
@@ -524,8 +526,9 @@ check_8_backups() {
       found=$((found+1))
       case $b in
         *.vmx.original|*.vmx.testcfg-original)
-          if [[ -f "$SRC/$n/$n.vmx" ]]; then
-            cmp -s "$b" "$SRC/$n/$n.vmx" \
+          local orig=${b##*/}; orig="$SRC/$n/${orig%.vmx.*}.vmx"
+          if [[ -f $orig ]]; then
+            cmp -s "$b" "$orig" \
               && ok "$n: $(basename "$b") is byte-identical to live source" \
               || warn "$n: $(basename "$b") differs from live source vmx"
           else

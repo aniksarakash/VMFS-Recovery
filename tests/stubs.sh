@@ -68,6 +68,7 @@ a=("$@"); from=${a[-3]}; to=${a[-2]}; map=${a[-1]}
 [[ -n ${HOLD:-} ]] && touch "$HOLD.started"
 while [[ -n ${HOLD:-} && -e $HOLD ]]; do sleep 0.2; done
 cp "$from" "$to"
+[[ -n ${SHORT:-} ]] && truncate -s "$SHORT" "$to"
 { echo "# Mapfile. Created by GNU ddrescue version 1.27"
   echo "# Command line: ddrescue $*"
   echo "0x00000000     +               1"

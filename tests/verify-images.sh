@@ -36,4 +36,22 @@ make_vm lost; map -; run lost
 check "unreadable areas are reported apart" '(( rc == 3 )) && said "524288 bytes that could not be read"'
 make_vm pending; map /; run pending
 check "a full-size image that was never finished fails" '(( rc == 1 )) && said "524288 bytes were never read"'
+
+bin="$tmp/bin"; mkdir "$bin"
+printf '#!/usr/bin/env bash\necho "9 ddrescue -v /mnt/vmfs/$WRITING/x /mnt/d/$WRITING/x m"\n' > "$bin/pgrep"; chmod +x "$bin/pgrep"
+make_vm busy; rm "$d"/sql_1*; WRITING=box PATH="$bin:$PATH" run busy
+check "a disk still to be copied is a warning, but not exit code 0" '(( rc == 1 )) && said "warn.*sql_1.vmdk.*still running"'
+make_vm other; rm "$d"/sql_1*; WRITING=box2 PATH="$bin:$PATH" run other
+check "a copy of another VM does not excuse a missing disk" '(( rc == 1 )) && said "FAIL.*uses sql_1.vmdk"'
+make_vm delta; head -c 70000 /dev/zero > "$d/sql-000001-delta.vmdk"
+printf '0x0  +  1\n0x00000000  0x00080000  +\n' > "$m/box--sql-000001-delta.vmdk.map"; run delta
+check "a snapshot file shorter than its map fails" '(( rc == 1 )) && said "sql-000001-delta.vmdk holds 70000 bytes"'
+make_vm keys; printf '%s\n' '#!/usr/bin/vmware' 'guestinfo.my-key/a = "1"' >> "$d/sql.vmx"; run keys
+check "comments and unusual keys in a .vmx are accepted" '(( rc == 0 )) && said "every line parses"'
+make_vm maps; mkdir "$tmp/maps/maps"; map +; mv "$m"/* "$tmp/maps/maps/"
+out=$(bash "$script" --dest "$tmp/maps" --src "$tmp/none" --mapdir "$tmp/maps/maps" </dev/null 2>&1); rc=$?
+check "the map folder is not taken for a VM" '(( rc == 0 )) && said "every byte was read"'
+make_vm backup; cp "$d/sql.vmx" "$d/sql.vmx.original"; mkdir -p "$tmp/live/box"; cp "$d/sql.vmx" "$tmp/live/box/"
+out=$(bash "$script" --dest "$tmp/backup" --src "$tmp/live" </dev/null 2>&1); rc=$?
+check "a .vmx backup is compared with the file it came from" 'said "sql.vmx.original is byte-identical"'
 (( fails == 0 )) && echo "All passed." || { echo "$fails failed."; exit 1; }
