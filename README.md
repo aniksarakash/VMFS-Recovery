@@ -1233,17 +1233,21 @@ sudo ./vmfs-copy.sh [options]
 | `--mapdir <path>` | `<dest>/.vmfs-recovery` | Where `ddrescue` mapfiles + per-file logs live |
 | `--big-mb <N>` | `1024` | `.vmdk` files ≥ N MB go through `ddrescue`; smaller via `rsync` |
 | `--all`, `-a` | off | Select every folder, skip the picker |
-| `--yes`, `-y` | off | Assume "yes" to the start/space prompts |
+| `--yes`, `-y` | off | Start without asking. Stops if space is short, never unmounts anything, and leaves a VM alone if its old map cannot be confirmed |
 | `--no-ddrescue` | off | `rsync` everything (faster, **no** bad-sector retry) |
 | `--keep-logs` | off | Also copy `vmware-*.log` files |
 | `--dry-run`, `-n` | off | Print the plan + space check, copy nothing |
 | `--no-sudo` | off | Already root / source is readable, call tools directly |
+| `--allow-local-dest` | off | Accept a destination on the Linux root filesystem |
+| `--refresh-vmx` | off | Replace staged `.vmx` files you have edited |
+| `--adopt-map <file>` | (none) | Continue an image from a map you know is right: one from outside `--mapdir`, or one made by an earlier version. Can be given more than once |
+| `--restart` | off | Move the selected disk images and their maps to `<dest>/.vmfs-recovery/set-aside`, then copy them again. Needs room for both copies |
 | `--menu`, `-m` | off | Force launch interactive operations menu dashboard |
 | `--help`, `-h` | (none) | Usage |
 
 **Design choices baked in:**
 
-- 🔁 **Resumable by default**, mapfiles persist in `--mapdir`; re-running never restarts a disk image from zero.
+- 🔁 **Resumable by default**, mapfiles persist in `--mapdir`. A small `.id` file beside each map records the datastore and the image it belongs to. If that does not match, the copier stops instead of skipping data.
 - 🧮 **Space check before it starts**, refuses (or warns) if the selection won't fit on the destination.
 - 🎚 **Sequential, never parallel**, one folder at a time, because concurrent USB I/O is what browns out enclosures and hangs WSL.
 - 🧾 **Verifies every folder**, compares apparent size of source vs destination and flags any real shortfall (excluded `.vswp`/`.log` are accounted for).
