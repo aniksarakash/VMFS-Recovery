@@ -320,6 +320,46 @@ check_2_boot_structures() {
   done
 }
 
+is_descriptor() {  # a descriptor is a small text file; delta and flat files are not
+  [[ -f $1 ]] || return 1
+  (( $(stat -c %s "$1" 2>/dev/null || echo 999999) <= 65536 )) || return 1
+  grep -aqm1 '^# Disk DescriptorFile' "$1" 2>/dev/null
+}
+
+desc_value() {  # $1 = descriptor, $2 = key
+  grep -am1 -i "^$2[[:space:]]*=" "$1" 2>/dev/null | sed -e 's/^[^=]*=[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/"//g'
+}
+
+# Writes made after a snapshot live only in the snapshot files, so the whole
+# chain has to be there, and each link has to match the parent it was made from.
+check_snapshot_chain() {  # $1 = folder basename
+  local n=$1 dir="$DEST/$1" d name hint parent want have ext links=0 broken=0 missing=bad
+  copy_in_flight "$n" && missing=warn
+  for d in "$dir"/*.vmdk; do
+    is_descriptor "$d" || continue
+    hint=$(desc_value "$d" parentFileNameHint)
+    [[ -n $hint ]] || continue
+    links=$((links+1))
+    name=$(basename "$d")
+    parent="$dir/${hint##*/}"
+    if [[ ! -f $parent ]]; then
+      $missing "$n: snapshot $name needs ${hint##*/}, which is not in $dir"; broken=1
+    else
+      want=$(desc_value "$d" parentCID); have=$(desc_value "$parent" CID)
+      if [[ -z $want || ${want,,} != "${have,,}" ]]; then
+        bad "$n: snapshot $name expects parent CID ${want:-unset}, but ${hint##*/} has ${have:-unset}"; broken=1
+      fi
+    fi
+    while IFS= read -r ext; do
+      [[ -z $ext || -f "$dir/${ext##*/}" ]] && continue
+      $missing "$n: snapshot $name needs ${ext##*/}, which is not in $dir"; broken=1
+    done < <(sed -nE 's/^(RW|RDONLY)[[:space:]][^"]*"([^"]+)".*/\2/p' "$d")
+  done
+  (( links )) || return 0
+  (( broken )) || ok "$n: snapshot chain is linked ($links snapshot descriptor(s), file contents not checked)"
+  info "$n: keep every snapshot file. They hold everything written after the snapshot was taken."
+}
+
 check_3_descriptor_agreement() {
   local target_vms=("$@")
   hdr "3. Descriptor agrees with the image"
@@ -342,23 +382,7 @@ check_3_descriptor_agreement() {
       warn "$n: descriptor declares $(( sec * 512 )) bytes, image holds $s"
     fi
 
-    shopt -s nullglob
-    local snap_descs=("$DEST/$n/"*-000*.vmdk)
-    shopt -u nullglob
-    for sd in "${snap_descs[@]:-}"; do
-      [[ -f $sd ]] || continue
-      local sline ssec styp sext ssz
-      sline=$(grep -m1 '^RW' "$sd" 2>/dev/null || echo "")
-      ssec=$(awk '{print $2}' <<<"$sline")
-      styp=$(awk '{print $3}' <<<"$sline")
-      sext=$(sed -e 's/^[^"]*"//' -e 's/".*$//' <<<"$sline")
-      if [[ -f "$DEST/$n/$sext" ]]; then
-        ssz=$(stat -c %s "$DEST/$n/$sext" 2>/dev/null || echo 0)
-        ok "$n: snapshot descriptor $(basename "$sd") ($styp -> $sext, $(gib "$ssz")) matches"
-      else
-        warn "$n: snapshot descriptor $(basename "$sd") declares $sext, not found under $DEST/$n"
-      fi
-    done
+    check_snapshot_chain "$n"
   done
 }
 
@@ -515,16 +539,17 @@ check_8_backups() {
 
 check_9_must_not_ship() {
   local target_vms=("$@")
-  hdr "9. Must not ship (clean restore directory)"
+  hdr "9. Lock files and saved memory"
   for n in "${target_vms[@]}"; do
     shopt -s nullglob
-    local junk=("$DEST/$n/"*.lck "$DEST/$n/"*.vmss "$DEST/$n/"*.vmem "$DEST/$n/"*-00000*.vmdk)
+    local locks=("$DEST/$n/"*.lck) saved=("$DEST/$n/"*.vmss "$DEST/$n/"*.vmem)
     shopt -u nullglob
-    if ((${#junk[@]})); then
-      for j in "${junk[@]}"; do warn "$n: remove before ESXi transfer -> $(basename "$j")"; done
-    else
-      ok "$n: no lock, no suspend state, no memory dump, no snapshot delta chain"
-    fi
+    local j
+    for j in "${locks[@]}"; do warn "$n: remove before ESXi transfer -> $(basename "$j")"; done
+    for j in "${saved[@]}"; do
+      warn "$n: $(basename "$j") holds the memory of a suspended VM or a snapshot. Keep it until the VM has booted and its data is checked."
+    done
+    (( ${#locks[@]} + ${#saved[@]} )) || ok "$n: no lock files, no suspend state, no memory dump"
   done
 }
 

@@ -638,7 +638,13 @@ Running `./verify-staged.sh` with no flags launches the **interactive verificati
    ```
 7. **Identity preservation**: Verifies disk reference is relative (`fileName = "<name>.vmdk"`) and `uuid.bios` is retained.
 8. **Reversible backups**: Checks that `.vmx.original` or `.bak-*` files exist and diffs against the live mount.
-9. **Must not ship**: Scans for lock files (`*.lck`), memory swap (`*.vswp`), suspend state (`*.vmss`), and snapshot delta chains.
+9. **Lock files and saved memory**: Lists lock files (`*.lck`) to remove. Also lists `*.vmss` and `*.vmem`, which hold the memory of a suspended VM or a snapshot; keep those until the VM has booted and its data is checked.
+
+**If the VM has snapshots, keep every snapshot file.** `VM-000001.vmdk` and its `-delta.vmdk` or `-sesparse.vmdk` hold everything written after the snapshot was taken. Check 3 fails if a file in the chain is missing or does not match its parent. To merge the chain, clone from the newest descriptor, the one the `.vmx` points at, on the ESXi host:
+
+```bash
+vmkfstools -i VM-000001.vmdk merged.vmdk
+```
 
 At the end of an audit, a clear verdict card is rendered:
 
