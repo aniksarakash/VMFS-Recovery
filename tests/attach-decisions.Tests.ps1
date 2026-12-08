@@ -20,7 +20,8 @@ BeforeAll {
 
   $wanted = 'Human', 'Inf', 'Ok', 'Note', 'Bad', 'Get-SampleVerdict', 'Get-TestExitCode', 'Test-VmfsFileSystem',
     'Get-MountState', 'Get-RunningCopy', 'Show-RunningCopy', 'Dismount-Datastore', 'Test-ReadyToDetach', 'Clear-OldMount',
-    'Test-Destination', 'Invoke-Step', 'OkDid', 'Protect-WindowsDisk', 'Protect-WslDisk', 'Invoke-DiskOnline'
+    'Test-Destination', 'Invoke-Step', 'OkDid', 'Protect-WindowsDisk', 'Protect-WslDisk', 'Invoke-DiskOnline',
+    'Invoke-DatastoreInspector'
   foreach ($f in $ast.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false)) {
     if ($f.Name -in $wanted) { . ([scriptblock]::Create($f.Extent.Text)) }
   }
@@ -35,6 +36,9 @@ BeforeAll {
 
 Describe 'the script' {
   It 'parses' { $errs.Count | Should -Be 0 }
+  It 'has no colour variable that runs into the next word' {
+    $text -cmatch '\$(RS|BD|DIM|RD|GR|YL|CY|MG|WH)[A-Za-z0-9_]' | Should -BeFalse
+  }
   It 'does not enter the mount namespace of other processes' { $text.Contains('nsenter') | Should -BeFalse }
 }
 
@@ -79,7 +83,22 @@ Describe 'the sample read test' {
   }
   It 'has its result used at both places that run it' {
     $text.Contains('$null = Test-VmfsFileSystem') | Should -BeFalse
-    [regex]::Matches($text, 'Return-OrExit \(Get-TestExitCode \$testOk \$DryRun\)').Count | Should -Be 2
+    [regex]::Matches($text, 'Return-OrExit \(Get-TestExitCode \(\$testOk -and \$inspectOk\) \$DryRun\)').Count | Should -Be 2
+  }
+}
+
+Describe 'the inspector' {
+  BeforeEach { Mock WslScript { throw 'nothing should be read' }; Mock Get-MountState { 'FREE' } }
+  It 'invents nothing in a dry run' {
+    Read-Run { Invoke-DatastoreInspector -Path /mnt/vmfs -Simulated }
+    $value | Should -Be @($true)
+    $said  | Should -Match 'would list'
+    $said  | Should -Not -Match 'Example|copy command'
+  }
+  It 'fails when the datastore cannot be read' {
+    Read-Run { Invoke-DatastoreInspector -Path /mnt/vmfs }
+    $value | Should -Be @($false)
+    $said  | Should -Match 'No folders could be read'
   }
 }
 
@@ -173,6 +192,21 @@ Describe 'clearing an old mount' {
     $value | Should -Be @($false)
     Should -Invoke WslScript -Times 0
   }
+  It 'takes -Yes as no' {
+    $Yes = $true
+    Mock Ask { $args[1] }
+    Read-Run { Clear-OldMount /mnt/vmfs }
+    $value | Should -Be @($false)
+    $said  | Should -Match 'umount /mnt/vmfs'
+    Should -Invoke WslScript -Times 0
+  }
+  It 'does not force a mount that still works' {
+    Mock Dismount-Datastore { $false }
+    Read-Run { Clear-OldMount /mnt/vmfs -Live }
+    $value | Should -Be @($false)
+    Should -Invoke Dismount-Datastore -Times 1 -Exactly
+    Should -Invoke WslScript -Times 0
+  }
   It 'clears it after a yes' {
     Read-Run { Clear-OldMount /mnt/vmfs }
     $value | Should -Be @($true)
@@ -211,8 +245,15 @@ Describe 'the destination check' {
     $value | Should -Be @($false)
     Should -Invoke WslScript -Times 0
   }
-  It 'does not remount during a copy' {
+  It 'never unmounts a drive that returns errors' {
     Mock Get-DriveMountState { 'DEAD' }
+    Read-Run { Test-Destination /mnt/d }
+    $value | Should -Be @($false)
+    $said  | Should -Match 'left alone'
+    Should -Invoke WslScript -Times 0
+  }
+  It 'does not mount during a copy' {
+    Mock Get-DriveMountState { 'NONE' }
     Mock Get-RunningCopy { 'rsync (pid 7)' }
     Read-Run { Test-Destination /mnt/d }
     $value | Should -Be @($false)
@@ -283,6 +324,13 @@ Describe 'bringing a disk online' {
     $value | Should -Be @($true)
     Should -Invoke Protect-WindowsDisk -Times 1 -Exactly
     Should -Invoke Set-Disk -Times 1 -Exactly -ParameterFilter { $Number -eq 3 -and $IsOffline -eq $false }
+  }
+  It 'leaves it offline when it cannot be set read-only' {
+    Mock Ask { 'y' }
+    Mock Protect-WindowsDisk { $false }
+    Read-Run { Invoke-DiskOnline @($one) 3 }
+    $value | Should -Be @($false)
+    Should -Invoke Set-Disk -Times 0
   }
   It 'with -Yes, needs the disk number' {
     $Yes = $true

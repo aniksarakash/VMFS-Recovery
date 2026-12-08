@@ -13,14 +13,10 @@
 # Get-PnpDevice (PnP), and usbipd. Supports enclosures in UAS, USB Mass Storage,
 # and raw/unloaded media states (such as Realtek RTL9210 and ASMedia bridges).
 #
-#   .\vmfs-attach.ps1                      # detect + interactive, offline + attach
-#   .\vmfs-attach.ps1 -Mount               # also mount VMFS6 inside WSL
-#   .\vmfs-attach.ps1 -Mount -Inspect      # mount + select & view contents with visual effects
-#   .\vmfs-attach.ps1 -Inspect             # select and view datastore contents & VM details
-#   .\vmfs-attach.ps1                      # interactive command-line dashboard with all options
-#   .\vmfs-attach.ps1 -Mount               # detect + offline + attach + mount VMFS6
-#   .\vmfs-attach.ps1 -Mount -Inspect      # mount + select & view contents with visual effects
-#   .\vmfs-attach.ps1 -Inspect             # select and view datastore contents & VM details
+#   .\vmfs-attach.ps1                      # menu
+#   .\vmfs-attach.ps1 -Mount               # take the disk offline, attach it to WSL, mount VMFS6
+#   .\vmfs-attach.ps1 -Mount -Inspect      # the same, then show folders, sizes and VM settings
+#   .\vmfs-attach.ps1 -Inspect             # show them for a mounted datastore; exits 1 if it cannot be read
 #   .\vmfs-attach.ps1 -Test                # read a sample of the mounted datastore; exits 1 if it fails or cannot run
 #   .\vmfs-attach.ps1 -Cycle               # full cycle: unmount, detach, re-attach, mount & test
 #   .\vmfs-attach.ps1 -Detach              # reverse it: unmount, detach; the disk stays offline in Windows
@@ -60,6 +56,9 @@ param(
 )
 
 $ErrorActionPreference = 'Continue'
+
+# A trailing slash would make a mounted path look unmounted.
+$Src = $Src -replace '(?<=.)/+$', ''
 
 #------------------------------------------------------------------------------
 # Presentation. Same vocabulary as vmfs-copy.sh so the two read as one tool.
@@ -220,7 +219,7 @@ function Get-RunningCopy {
 timeout 10 ps -eo pid=,comm=,args= 2>/dev/null | awk '
   $2 == "rsync" && / --daemon/ { next }
   $2 == "ddrescue" || $2 == "rsync" { print "COPY " $2 " (pid " $1 ")"; next }
-  $3 ~ /(^|\/)bash$/ && $4 ~ /(^|\/)vmfs-copy\.sh$/ { print "COPY vmfs-copy.sh (pid " $1 ")" }'
+  $3 ~ /(^|\/)bash$/ && $4 !~ /^-/ && / ([^ ]*\/)?vmfs-copy\.sh( |$)/ { print "COPY vmfs-copy.sh (pid " $1 ")" }'
 [ "${PIPESTATUS[0]}" = 0 ] && echo SCANNED
 '@
   $lines = @(WslScript $sh | ForEach-Object { "$_".Trim() })
@@ -280,17 +279,20 @@ function Test-ReadyToDetach ([string] $Path, [bool] $Forced, [bool] $PlanOnly) {
   return $false
 }
 
-# Takes an old mount away, after asking, so the path can be mounted again. This
-# ends vmfs6-fuse, so it never goes ahead during a copy. -Force does not change that.
-function Clear-OldMount ([string] $Path) {
+# Takes an old mount away so the path can be mounted again. It needs a yes, which
+# -Yes does not give, and never goes ahead during a copy. -Force does not change that.
+# A mount that still works (-Live) may be in use, so it is not forced off.
+function Clear-OldMount ([string] $Path, [switch] $Live) {
   $copies = @(Get-RunningCopy)
   if ($copies.Count) { Show-RunningCopy $copies; return $false }
-  if ((Ask "No copy is running. Unmount ${Path}? [Y/n]" 'y') -notmatch '^[yY]') {
-    Note "Left $Path as it was."
+  if ((Ask "No copy is running. Unmount ${Path}? [y/N]" 'n') -notmatch '^[yY]') {
+    Note "Left $Path as it was. To unmount it yourself:"
+    Inf "     $DIM wsl -u root -- umount $Path$RS"
     return $false
   }
   $copies = @(Get-RunningCopy)
   if ($copies.Count) { Show-RunningCopy $copies; return $false }
+  if ($Live) { return (Dismount-Datastore $Path) }
   $sh = @'
 timeout 20 fusermount -u -- '__PATH__' 2>/dev/null || umount -l -- '__PATH__' 2>/dev/null || umount -f -- '__PATH__' 2>/dev/null
 sleep 0.3
@@ -329,15 +331,17 @@ function Test-Destination ([string] $Path) {
   $root   = "/mnt/$($Matches[1])"
   $letter = "$($Matches[1].ToUpper()):"
   $state  = Get-DriveMountState $root
-  if ($state -in 'NONE', 'DEAD' -and @(Get-RunningCopy).Count -eq 0) {
-    $sh = "mkdir -p '$root'; mount -t drvfs '$letter' '$root'"
-    if ($state -eq 'DEAD') { $sh = "umount -l '$root'; $sh" }
-    WslScript $sh | Out-Null
+  if ($state -eq 'NONE' -and @(Get-RunningCopy).Count -eq 0) {
+    WslScript "mkdir -p '$root'; mount -t drvfs '$letter' '$root'" | Out-Null
     $state = Get-DriveMountState $root
   }
   if ($state -eq 'READY') { Ok "Windows drive $letter is mounted at $root."; return $true }
   Bad "Windows drive $letter is not ready at $root in WSL ($($state.ToLower()))."
   Inf '  Do not copy there yet. Without the drive, files go into the WSL virtual disk.'
+  if ($state -eq 'DEAD') {
+    Inf '  It is mounted but returns errors, and was left alone. If nothing uses it, in WSL:'
+    Inf "     $DIM sudo umount $root && sudo mount -t drvfs $letter $root$RS"
+  }
   return $false
 }
 
@@ -449,7 +453,11 @@ function Invoke-DiskOnline ([object[]] $Disks, [int] $Number) {
       return $false
     }
   }
-  $null = Protect-WindowsDisk $d.Number
+  if (-not (Protect-WindowsDisk $d.Number)) {
+    Bad "Left $name offline, because it would be writable. To bring it online anyway:"
+    Inf "     $DIM Set-Disk -Number $($d.Number) -IsOffline `$false$RS"
+    return $false
+  }
   if (-not (Invoke-Step "bring $name online" { Set-Disk -Number $d.Number -IsOffline $false -ErrorAction Stop })) { return $false }
   OkDid "Brought $name online. Do not format it or let Windows repair it."
   return $true
@@ -570,12 +578,18 @@ function Get-EnclosureFromTable {
 #==============================================================================
 # Command Line Visual Effects: Datastore Content & Storage Inspector
 #==============================================================================
+# Returns $true when folders were read and shown, or when only a plan was asked for.
 function Invoke-DatastoreInspector {
   param(
     [string] $Path = $Src,
     [switch] $Simulated,
     [string] $TargetVm = $SelectVm
   )
+
+  if ($Simulated) {
+    Note "would list the folders, files, sizes and VM settings found at $Path"
+    return $true
+  }
 
   Write-Host ''
   Write-Host "  $BD┌─ VMFS DATASTORE CONTENT & STORAGE INSPECTOR ──────────────────────────────┐$RS"
@@ -585,7 +599,7 @@ function Invoke-DatastoreInspector {
   Write-Host ''
 
   $info = $null
-  if (-not $Simulated -and (Get-MountState $Path) -eq 'LIVE') {
+  if ((Get-MountState $Path) -eq 'LIVE') {
     $py = @"
 python3 - << 'PYEOF'
 import os, sys, json, re
@@ -697,71 +711,8 @@ PYEOF
   }
 
   if (-not $info -or -not $info.folders -or $info.folders.Count -eq 0) {
-    if ($DryRun -or $Simulated) {
-      Write-Host ''
-      Write-Host "  $RD$BD*** SAMPLE LAYOUT - NOT YOUR DATASTORE ***$RS"
-      Write-Host "  $RD Nothing was read from $Path. The datastore is not mounted, so the tree$RS"
-      Write-Host "  $RD below is placeholder data showing the shape of the report only. Do not$RS"
-      Write-Host "  $RD read any name, size or verdict in it as a fact about your disk.$RS"
-      Write-Host ''
-      $info = [pscustomobject]@{
-        mount = $Path
-        mounted = $true
-        total_bytes = 536870912000
-        used_bytes  = 171798691840
-        free_bytes  = 365072220160
-        folders = @(
-          [pscustomobject]@{
-            name = 'Example-VM-001'
-            size_bytes = 107374182400
-            file_count = 3
-            vmx = [pscustomobject]@{
-              displayName = 'Example-VM-001'
-              guestOS     = 'other-64'
-              numvcpus    = '2'
-              memsize     = '4096'
-              'ethernet0.generatedAddress' = '00:00:00:00:00:01'
-              'scsi0:0.fileName' = 'Example-VM-001.vmdk'
-            }
-            files = @(
-              [pscustomobject]@{ name = 'Example-VM-001-flat.vmdk'; size_bytes = 107374182400; type = 'VMDK-DATA' },
-              [pscustomobject]@{ name = 'Example-VM-001.vmdk'; size_bytes = 512; type = 'VMDK' },
-              [pscustomobject]@{ name = 'Example-VM-001.vmx'; size_bytes = 2048; type = 'VMX' }
-            )
-          },
-          [pscustomobject]@{
-            name = 'Example-VM-002'
-            size_bytes = 53687091200
-            file_count = 3
-            vmx = [pscustomobject]@{
-              displayName = 'Example-VM-002'
-              guestOS     = 'other-64'
-              numvcpus    = '1'
-              memsize     = '2048'
-              'ethernet0.generatedAddress' = '00:00:00:00:00:02'
-              'scsi0:0.fileName' = 'Example-VM-002.vmdk'
-            }
-            files = @(
-              [pscustomobject]@{ name = 'Example-VM-002-flat.vmdk'; size_bytes = 53687091200; type = 'VMDK-DATA' },
-              [pscustomobject]@{ name = 'Example-VM-002.vmdk'; size_bytes = 512; type = 'VMDK' },
-              [pscustomobject]@{ name = 'Example-VM-002.vmx'; size_bytes = 2048; type = 'VMX' }
-            )
-          },
-          [pscustomobject]@{
-            name = 'Example-ISO-Folder'
-            size_bytes = 10737418240
-            file_count = 1
-            vmx = $null
-            files = @(
-              [pscustomobject]@{ name = 'example.iso'; size_bytes = 10737418240; type = 'ISO' }
-            )
-          }
-        )
-      }
-    } else {
-      Note "Datastore at $Path is currently empty or not responding to scanner."
-      return
-    }
+    Bad "No folders could be read at $Path."
+    return $false
   }
 
   if ($info.total_bytes -gt 0) {
@@ -791,7 +742,7 @@ PYEOF
   Write-Host ''
 
   # Automatically print full tree of files
-  Write-Host "  $BDDatastore Hierarchy (Files & Sizes):$RS"
+  Write-Host "  ${BD}Datastore Hierarchy (Files & Sizes):$RS"
   foreach ($f in $info.folders) {
     Write-Host "  $BD📁 $($f.name)/$RS $DIM($(Human $f.size_bytes), $($f.file_count) files)$RS"
     $files = @($f.files)
@@ -828,7 +779,7 @@ PYEOF
 
     if ($choice -eq 'all') {
       Write-Host ''
-      Write-Host "  $BDComplete Datastore Hierarchy:$RS"
+      Write-Host "  ${BD}Complete Datastore Hierarchy:$RS"
       foreach ($f in $info.folders) {
         Write-Host "  $BD📁 $($f.name)/$RS $DIM($(Human $f.size_bytes), $($f.file_count) files)$RS"
         $files = @($f.files)
@@ -907,6 +858,7 @@ PYEOF
 
     if ($Yes -or [Console]::IsInputRedirected) { $loop = $false }
   }
+  return $true
 }
 
 #------------------------------------------------------------------------------
@@ -1225,7 +1177,7 @@ function Show-InteractiveMenu {
 
   Write-Host ''
   Write-Host "  $BR_CY╔══════════════════════════════════════════════════════════════════════════════════════╗$RS"
-  Write-Host "  $BR_CY║$RS  $BR_WH$BD⚡ VMFS6 RECOVERY & DATASTORE MANAGEMENT SUITE$RS$BR_CY                                    ║$RS"
+  Write-Host "  $BR_CY║$RS  $BR_WH${BD}VMFS6 attach helper$RS$BR_CY                                                                 ║$RS"
   Write-Host "  $BR_CY║$RS  $DIM VMware VMFS6 · USB Enclosure Passthrough · Datastore Mounting & Diagnostics$RS$BR_CY      ║$RS"
   Write-Host "  $BR_CY╚══════════════════════════════════════════════════════════════════════════════════════╝$RS"
   Write-Host ''
@@ -1285,7 +1237,7 @@ function Return-OrExit ([int]$Code = 0) {
     $ans = Ask "Press [Enter] to return to Main Menu, or 'q' to exit" ''
     if ($ans -match '^[qQ]') {
       Write-Host ''
-      Inf "$DIMExited.$RS"
+      Inf "${DIM}Exited.$RS"
       Write-Host ''
       exit $Code
     }
@@ -1346,7 +1298,7 @@ function Return-OrExit ([int]$Code = 0) {
       }
       { $_ -in 'Q', 'QUIT', 'EXIT', '0' } {
         Write-Host ''
-        Inf "$DIMExited without making changes.$RS"
+        Inf "${DIM}Exited.$RS"
         Write-Host ''
         exit 0
       }
@@ -1411,6 +1363,7 @@ if ($Distro) { Ok "WSL reachable ($Distro)." } else { Ok 'WSL reachable.' }
 if ($DryRun) { Note '-DryRun: nothing will be changed.' }
 
 $testOk = $true
+$inspectOk = $true
 if (($Inspect -or $Test) -and -not $Mount -and -not $Detach -and -not $Cycle) {
   $curState = Get-MountState $Src
   if ($curState -eq 'BUSY' -and -not $DryRun) {
@@ -1423,10 +1376,13 @@ if (($Inspect -or $Test) -and -not $Mount -and -not $Detach -and -not $Cycle) {
   if ($Test) {
     $testOk = Test-VmfsFileSystem -Path $Src -Simulated:$isSim
   }
-  if ($Inspect -or -not $Test) {
-    Invoke-DatastoreInspector -Path $Src -Simulated:$isSim
+  if ($Inspect -and $isSim -and -not $DryRun) {
+    Bad "$Src is not mounted or cannot be read, so there is nothing to inspect."
+    $inspectOk = $false
+  } elseif ($Inspect) {
+    $inspectOk = Invoke-DatastoreInspector -Path $Src -Simulated:$DryRun
   }
-  Return-OrExit (Get-TestExitCode $testOk $DryRun)
+  Return-OrExit (Get-TestExitCode ($testOk -and $inspectOk) $DryRun)
   continue menuLoop
 }
 
@@ -1451,7 +1407,12 @@ if ($Detach -or $Cycle) {
     } elseif ($att.Count -eq 0) {
       Note 'Nothing is currently attached.'
     } else {
-      $BusId = Ask "Which BUSID to detach? [$($att.BusId -join ', ')]" $att[0].BusId
+      $BusId = Ask "Which BUSID to detach? [$($att.BusId -join ', ')], or Enter for none" ''
+      if (-not $BusId) {
+        Bad 'Several devices are attached and none was chosen, so nothing was detached. Name one with -BusId.'
+        Return-OrExit 1
+        continue menuLoop
+      }
     }
   }
   if ($BusId) {
@@ -2041,7 +2002,7 @@ if ($state -eq 'LIVE') {
   if ($srv -match '(/dev/[A-Za-z0-9]+)') { $srvDev = $Matches[1] }
   if (-not $DryRun -and $srvDev -and $srvDev -ne "/dev/$PartName") {
     Note "$Src is already mounted, but from $srvDev, not /dev/$PartName."
-    if (-not (Clear-OldMount $Src)) {
+    if (-not (Clear-OldMount $Src -Live)) {
       Bad "$Src still shows $srvDev, not the disk you just attached."
       Return-OrExit 1
       continue menuLoop
@@ -2091,11 +2052,11 @@ if ($Test) {
 }
 
 if ($Inspect -or $DryRun) {
-  Invoke-DatastoreInspector -Path $Src -Simulated:$DryRun
+  $inspectOk = Invoke-DatastoreInspector -Path $Src -Simulated:$DryRun
 } else {
   $askInspect = Ask 'Select and view datastore contents, VM configs & sizes with visual effects? [Y/n]' 'y'
   if ($askInspect -notmatch '^[nN]') {
-    Invoke-DatastoreInspector -Path $Src
+    $null = Invoke-DatastoreInspector -Path $Src
   }
 }
 
@@ -2115,7 +2076,7 @@ Inf "  ${DIM}When the copy is done, unwind cleanly with:$RS"
 Inf "     $DIM .\vmfs-attach.ps1 -Detach$RS"
 Write-Host ''
 
-  Return-OrExit (Get-TestExitCode $testOk $DryRun)
+  Return-OrExit (Get-TestExitCode ($testOk -and $inspectOk) $DryRun)
   } catch [System.OperationCanceledException] {
     continue menuLoop
   } catch {
