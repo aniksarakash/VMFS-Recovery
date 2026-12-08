@@ -13,10 +13,12 @@ BeforeAll {
 
   function Wsl        { throw 'not mocked: Wsl' }
   function WslScript  { throw 'not mocked: WslScript' }
+  function Get-DriveMountState { throw 'not mocked: Get-DriveMountState' }
   function Ask        { throw 'not mocked: Ask' }
 
   $wanted = 'Human', 'Inf', 'Ok', 'Note', 'Bad', 'Get-SampleVerdict', 'Get-TestExitCode', 'Test-VmfsFileSystem',
-    'Get-MountState', 'Get-RunningCopy', 'Show-RunningCopy', 'Dismount-Datastore', 'Test-ReadyToDetach', 'Clear-OldMount'
+    'Get-MountState', 'Get-RunningCopy', 'Show-RunningCopy', 'Dismount-Datastore', 'Test-ReadyToDetach', 'Clear-OldMount',
+    'Test-Destination'
   foreach ($f in $ast.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false)) {
     if ($f.Name -in $wanted) { . ([scriptblock]::Create($f.Extent.Text)) }
   }
@@ -173,5 +175,50 @@ Describe 'clearing an old mount' {
     Read-Run { Clear-OldMount /mnt/vmfs }
     $value | Should -Be @($true)
     Should -Invoke WslScript -Times 1 -Exactly
+  }
+}
+
+Describe 'the destination check' {
+  BeforeEach {
+    Mock Get-RunningCopy { }
+    Mock WslScript { }
+  }
+  It 'accepts a mounted drive and changes nothing' {
+    Mock Get-DriveMountState { 'READY' }
+    Read-Run { Test-Destination /mnt/d/restore }
+    $value | Should -Be @($true)
+    Should -Invoke Get-DriveMountState -ParameterFilter { $args -contains '/mnt/d' }
+    Should -Invoke WslScript -Times 0
+  }
+  It 'mounts a missing drive at /mnt/d, not over the folder' {
+    $script:looks = 0
+    Mock Get-DriveMountState { $script:looks++; if ($script:looks -gt 1) { 'READY' } else { 'NONE' } }
+    Read-Run { Test-Destination /mnt/d/restore }
+    $value | Should -Be @($true)
+    Should -Invoke WslScript -Times 1 -Exactly -ParameterFilter { "$args" -match "drvfs 'D:' '/mnt/d'$" -and "$args" -notmatch 'umount' }
+  }
+  It 'does not accept a plain folder when the drive is gone' {
+    Mock Get-DriveMountState { 'NONE' }
+    Read-Run { Test-Destination /mnt/d }
+    $value | Should -Be @($false)
+    $said  | Should -Match 'Do not copy there yet'
+  }
+  It 'leaves <state> alone' -ForEach @(@{ state = 'SLOW' }, @{ state = 'OTHER' }, @{ state = 'UNKNOWN' }) {
+    Mock Get-DriveMountState { $state }
+    Read-Run { Test-Destination /mnt/d }
+    $value | Should -Be @($false)
+    Should -Invoke WslScript -Times 0
+  }
+  It 'does not remount during a copy' {
+    Mock Get-DriveMountState { 'DEAD' }
+    Mock Get-RunningCopy { 'rsync (pid 7)' }
+    Read-Run { Test-Destination /mnt/d }
+    $value | Should -Be @($false)
+    Should -Invoke WslScript -Times 0
+  }
+  It 'does not take /mnt/data for drive D' {
+    Read-Run { Test-Destination /mnt/data }
+    $value | Should -Be @($false)
+    Should -Invoke WslScript -Times 0
   }
 }

@@ -300,6 +300,45 @@ mkdir -p -- '__PATH__' 2>/dev/null
   return ((Get-MountState $Path) -eq 'FREE')
 }
 
+# When a Windows drive drops off, /mnt/d stays behind as a plain Linux folder that
+# lists and answers df like a drive, so ask what is mounted there.
+# READY, SLOW, DEAD (mounted, errors), NONE (plain folder) or OTHER (not a Windows drive)
+function Get-DriveMountState ([string] $Root) {
+  $sh = @'
+f=$(findmnt -n -r -o TARGET,FSTYPE --target '__ROOT__' 2>/dev/null | tail -n1)
+case "$f" in
+  '__ROOT__ 9p'|'__ROOT__ drvfs'|'__ROOT__ virtiofs') ;;
+  '__ROOT__ '*) echo OTHER; exit 0 ;;
+  *) echo NONE; exit 0 ;;
+esac
+timeout 8 df -B1 -- '__ROOT__' >/dev/null 2>&1
+case $? in 0) echo READY ;; 124) echo SLOW ;; *) echo DEAD ;; esac
+'@
+  $t = (@(WslScript ($sh -replace '__ROOT__', $Root)) -join ' ')
+  if ($t -cmatch '\b(READY|SLOW|DEAD|NONE|OTHER)\b') { return $Matches[1] }
+  return 'UNKNOWN'
+}
+
+function Test-Destination ([string] $Path) {
+  if ($Path -notmatch '^/mnt/([A-Za-z])(/|$)') {
+    Note "Destination $Path is not a Windows drive under /mnt, so it was not checked."
+    return $false
+  }
+  $root   = "/mnt/$($Matches[1])"
+  $letter = "$($Matches[1].ToUpper()):"
+  $state  = Get-DriveMountState $root
+  if ($state -in 'NONE', 'DEAD' -and @(Get-RunningCopy).Count -eq 0) {
+    $sh = "mkdir -p '$root'; mount -t drvfs '$letter' '$root'"
+    if ($state -eq 'DEAD') { $sh = "umount -l '$root'; $sh" }
+    WslScript $sh | Out-Null
+    $state = Get-DriveMountState $root
+  }
+  if ($state -eq 'READY') { Ok "Windows drive $letter is mounted at $root."; return $true }
+  Bad "Windows drive $letter is not ready at $root in WSL ($($state.ToLower()))."
+  Inf '  Do not copy there yet. Without the drive, files go into the WSL virtual disk.'
+  return $false
+}
+
 function Get-DriveIdentity ([string] $Base) {
   $sh = @'
 udevadm settle -t 8 >/dev/null 2>&1
@@ -1988,17 +2027,7 @@ if ($DryRun) { Note 'Plan complete. Nothing was attached or mounted, because -Dr
 else {
   if ($testOk) { Ok "Datastore is mounted at $Src." }
   else { Bad "Datastore is mounted at $Src, but the sample read test did not pass." }
-  if ($Dest -match '^/mnt/([A-Za-z])') {
-    $dLetter = "$($Matches[1].ToUpper()):"
-    $dCheck = "$(Wsl "df -B1 '$Dest' >/dev/null 2>&1 && echo OK || echo FAIL")"
-    if ($dCheck -notmatch 'OK') {
-      Wsl "umount -l '$Dest' 2>/dev/null; mkdir -p '$Dest' 2>/dev/null; mount -t drvfs '$dLetter' '$Dest' 2>/dev/null; exit 0" | Out-Null
-      $dCheck2 = "$(Wsl "df -B1 '$Dest' >/dev/null 2>&1 && echo OK || echo FAIL")"
-      if ($dCheck2 -match 'OK') {
-        Ok "Destination drive $Dest ($dLetter) verified and ready in WSL."
-      }
-    }
-  }
+  $null = Test-Destination $Dest
 }
 Write-Host ''
 Inf "  ${BD}Next, inside WSL (or in your WSL terminal):$RS"
