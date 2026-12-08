@@ -45,4 +45,17 @@ fresh; DEST_ON=/mnt/z DF_RC=1 run drive --dest /mnt/z/none
 check "--yes does not unmount a drive that returns errors" '(( rc == 1 )) && untouched'
 fresh; DEST_ON=/mnt/z DF_RC=1 PS_LIST="79 79 rsync rsync a b" answer drive y --dest /mnt/z/none
 check "nor does a yes while rsync runs" '(( rc == 1 )) && untouched && said "rsync \(pid 79\)"'
+
+fresh; touch "$tmp/hold"
+HOLD="$tmp/hold" run one > /dev/null & first=$!
+for ((i = 0; i < 100; i++)); do [[ -e $tmp/hold.started ]] && break; sleep 0.3; done
+run one
+check "a second copy to the same destination does not start" '(( rc == 1 )) && said "Another copy to .* is running"'
+run two
+check "a copy to another destination does" '(( rc == 0 ))'
+rm "$tmp/hold"; wait "$first"
+run one
+check "the lock is free again afterwards" '(( rc == 0 ))'
+PS_LIST="80 80 ddrescue ddrescue /x $tmp/four/vm/vm-flat.vmdk /y" run four
+check "a ddrescue that writes there without a lock also counts" '(( rc == 1 )) && said "Another copy to .* is running"'
 finish

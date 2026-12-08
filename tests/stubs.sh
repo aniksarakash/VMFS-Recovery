@@ -4,7 +4,7 @@ set -uo pipefail
 script=$(realpath "${1:-$(dirname "$0")/../vmfs-copy.sh}")
 tmp=$(mktemp -d) || exit 2
 daemon=''
-trap '[[ -n $daemon ]] && kill "$daemon" 2>/dev/null; rm -rf "$tmp"' EXIT
+trap '[[ -n $daemon ]] && kill "$daemon" 2>/dev/null; grep -s "^/tmp/vmfs-copy-[0-9]*.lock$" "$tmp/locks" | sort -u | xargs -r rm -f; rm -rf "$tmp"' EXIT
 fails=0
 bin="$tmp/bin"; src="$tmp/src"; mkdir -p "$bin" "$src/vm"
 real_awk=$(command -v awk); real_ls=$(command -v ls); real_mkdir=$(command -v mkdir)
@@ -49,10 +49,18 @@ cat > "$bin/ps" <<'STUB'
 [[ ${PS_LIST:-} == fail ]] && exit 1
 echo "1 1 init /sbin/init"; echo "${PS_LIST:-}"
 STUB
+# Git Bash has no flock, so perl takes the lock on the given descriptor.
+cat > "$bin/flock" <<STUB
+#!/usr/bin/env bash
+readlink "/proc/\$\$/fd/\$2" >> "$tmp/locks"
+exec perl -e 'open(F, "<&=", shift) or exit 2; exit !flock(F, 6)' "\$2"
+STUB
 # Copies the file in full and exits 0, as ddrescue does after bad sectors.
 cat > "$bin/ddrescue" <<'STUB'
 #!/usr/bin/env bash
 a=("$@"); from=${a[-3]}; to=${a[-2]}; map=${a[-1]}
+[[ -n ${HOLD:-} ]] && touch "$HOLD.started"
+while [[ -n ${HOLD:-} && -e $HOLD ]]; do sleep 0.2; done
 cp "$from" "$to"
 { echo "# Mapfile. Created by GNU ddrescue version 1.27"
   echo "# Command line: ddrescue $*"

@@ -1091,6 +1091,29 @@ sizes_match() {   # $1 source folder  $2 copy  $3.. .vmx files left alone
   ok "File sizes match for all $n file(s). Contents were not compared."
 }
 
+# One copy at a time per destination. The lock file lives in /tmp because flock
+# may not work on a Windows drive. It is created without following links and then
+# only opened for reading, so a run as root and a run through sudo can share it.
+LOCK_FD=''
+lock_dest() {
+  local f procs
+  command -v flock >/dev/null 2>&1 || { err "flock not found. Install it first: sudo apt install util-linux"; return 1; }
+  f="/tmp/vmfs-copy-$(realpath -m -- "$DEST" | cksum | cut -d' ' -f1).lock"
+  ( umask 022; set -C; : > "$f" ) 2>/dev/null
+  if [[ ! -f $f || -L $f ]] || ! exec {LOCK_FD}<"$f"; then
+    err "Cannot open the lock file $f, so it is not certain that no other copy is running."
+    return 1
+  fi
+  # A ddrescue started by hand, or left behind by a closed window, has no lock.
+  procs=$(ps -eo pid=,pgid=,comm=,args= 2>/dev/null | awk '$3 == "ddrescue"')
+  if ! flock -n "$LOCK_FD" || [[ $procs == *" $DEST/"* ]]; then
+    unlock_dest
+    err "Another copy to '$DEST' is running. Nothing was started."
+    return 1
+  fi
+}
+unlock_dest() { exec {LOCK_FD}<&-; }
+
 # Execute copy for the given array of indices in SEL
 execute_copy() {
   local count=0
@@ -1138,6 +1161,8 @@ execute_copy() {
     read -r -p "  Start copy now? [Y/n]: " go
     if [[ $go =~ ^[nN] ]]; then info "Copy cancelled by operator."; return 0; fi
   fi
+
+  lock_dest || return 1
 
   for i in "${SEL[@]}"; do
     idx=$((i-1)); local name=${NAMES[idx]}
@@ -1196,6 +1221,8 @@ execute_copy() {
     else                        DONE+=("$name")
     fi
   done
+
+  unlock_dest
 
   # Summary
   printf '\n'; hr
