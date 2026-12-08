@@ -37,10 +37,13 @@ fresh; LS=gone PS_LIST="77 77 ddrescue ddrescue a b c" answer busy y
 check "no question while ddrescue runs" '(( rc == 1 )) && untouched && said "ddrescue \(pid 77\)"'
 fresh; LS=gone PS_LIST="78 78 vmfs-copy.sh bash ./vmfs-copy.sh" answer busy2 y
 check "another copier counts as a copy" '(( rc == 1 )) && untouched && said "vmfs-copy.sh \(pid 78\)"'
+fresh; LS=gone PS_LIST="78 78 vmfs-copy.sh bash /mnt/c/Users/First Last/vmfs-copy.sh --all" answer busy4 y
+check "also when its path contains a space" '(( rc == 1 )) && untouched && said "vmfs-copy.sh \(pid 78\)"'
 fresh; LS=gone PS_LIST=fail answer busy3 y
 check "an unreadable process list counts as a copy" '(( rc == 1 )) && untouched'
 for how in gone empty; do
-  fresh; LS=$how answer "agreed-$how" $'y\ny\ny'
+  # A shell that started this copier is not another copy.
+  fresh; LS=$how PS_LIST="82 82 bash bash -lc sudo ./vmfs-copy.sh --all" answer "agreed-$how" $'y\ny\ny'
   check "$how: after a yes it is unmounted, mounted again and copied" \
     '(( rc == 0 )) && [[ -s $tmp/unmounts ]] && ! kill -0 "$daemon" 2>/dev/null && said "vm copied"'
 done
@@ -67,9 +70,11 @@ run one
 check "a second copy to the same destination does not start" '(( rc == 1 )) && said "Another copy to .* is running"'
 run two
 check "a copy to another destination does" '(( rc == 0 ))'
+run three --mapdir "$tmp/one/.vmfs-recovery"
+check "two copies do not use one map folder at the same time" '(( rc == 1 )) && said "Another copy to .* is running"'
 rm "$tmp/hold"; wait "$first"
 run one
 check "the lock is free again afterwards" '(( rc == 0 ))'
-PS_LIST="80 80 ddrescue ddrescue /x $tmp/four/vm/vm-flat.vmdk /y" run four
+PS_LIST="80 80 ddrescue ddrescue /x $tmp/four/vm/vm-flat.vmdk /y" run four --dest "$tmp/four/"
 check "a ddrescue that writes there without a lock also counts" '(( rc == 1 )) && said "Another copy to .* is running"'
 finish

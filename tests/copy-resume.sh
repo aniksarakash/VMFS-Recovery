@@ -11,10 +11,11 @@ old_copy() {  # an image and a map that says all of it was read
   printf '# Command line: ddrescue %s %s m\n0x0  +  1\n0x00000000  0x00200000  +\n' \
     {"$src","$dest"}/vm/vm-flat.vmdk > "$map"
 }
+known() { printf 'vmfs_uuid=aaaa-1\nfolder=vm\n' > "$dest/.vmfs-recovery/vm.folder.id"; }  # its origin is on record
 kept()  { head -c 3 "$dest/vm/vm-flat.vmdk" | grep -q ooo; }
 aside() { compgen -G "$dest/.vmfs-recovery/set-aside/*--vm--vm-flat.vmdk/$1" >/dev/null; }
 
-old_copy restart; run restart --restart
+old_copy restart; known; run restart --restart
 check "--restart copies the disk again" '(( rc == 0 )) && ! kept'
 check "the old image and its map are moved together" \
   'aside vm-flat.vmdk && aside "*.map" && grep -q ooo "$dest"/.vmfs-recovery/set-aside/*/vm-flat.vmdk'
@@ -24,7 +25,7 @@ old_copy space; FREE=1000 run space --restart
 check "--restart needs room for a whole new copy" '(( rc == 1 )) && kept && ! aside "*"'
 old_copy rsync; run rsync --restart --no-ddrescue
 check "--restart without ddrescue is refused" '(( rc == 1 )) && kept'
-old_copy stuck; printf '#!/usr/bin/env bash\nexit 1\n' > "$bin/mv"; chmod +x "$bin/mv"; run stuck --restart; rm "$bin/mv"
+old_copy stuck; known; printf '#!/usr/bin/env bash\nexit 1\n' > "$bin/mv"; chmod +x "$bin/mv"; run stuck --restart; rm "$bin/mv"
 check "nothing is copied when the old files cannot be moved" '(( rc == 1 )) && kept && [[ ! -e $dest/vm/vm.vmx ]]'
 
 # A copy made by this version, then its image is marked so a new copy shows.
@@ -53,8 +54,8 @@ UUID=none run second
 check "an unreadable UUID is not trusted with --yes" 'untouched && said "Cannot confirm"'
 UUID=none run second --adopt-map "$map"
 check "--adopt-map accepts it, and the known UUID is kept" '(( rc == 0 )) && kept && grep -qx vmfs_uuid=aaaa-1 "$map.id"'
-own_copy fresh; rm "$dest/vm/vm-flat.vmdk"; UUID=none run fresh
-check "a new copy does not inherit the UUID of an old one" '(( rc == 0 )) && grep -qx vmfs_uuid= "$map.id"'
+own_copy fresh; rm -r "$dest/vm"; UUID=none run fresh
+check "a new copy does not inherit the UUID of an old one" '(( rc == 0 )) && grep -qx vmfs_uuid= "$map.id" && grep -qx vmfs_uuid= "$dest/.vmfs-recovery/vm.folder.id"'
 own_copy mtime; touch -d "2020-01-01" "$src/vm/vm-flat.vmdk"; run mtime
 check "a changed source is refused" 'untouched && said "different: source_mtime"'
 own_copy moved; mkdir "$tmp/moved2"; mv "$dest"/* "$dest/.vmfs-recovery" "$tmp/moved2"; dest="$tmp/moved2"; map="${map/moved/moved2}"; run moved2
@@ -79,11 +80,47 @@ run nomap --adopt-map "$tmp/outside.map"
 check "--adopt-map takes a map from outside" '(( rc == 0 )) && kept && [[ -s $map && -s $map.id && -s $tmp/outside.map ]]'
 printf '# Command line: ddrescue a b c\n0x00000000  0x00200000  +\n' > "$tmp/stray.map"; run stray --adopt-map "$tmp/stray.map"
 check "a map that fits no image is named" '(( rc == 0 )) && said "stray.map was not used"'
-old_copy nomap2; rm "$map"; answer nomap2 $'y
+old_copy nomap2; known; rm "$map"; answer nomap2 $'y
 y'
 check "an image without a map is moved aside after a yes" '(( rc == 0 )) && ! kept && aside vm-flat.vmdk'
 old_copy half; truncate -s 4096 "$dest/vm/vm-flat.vmdk"; run half --adopt-map "$map"
 check "a map that claims more than the image holds is never used" 'untouched && said "cannot be used"'
-old_copy gone; rm "$dest/vm/vm-flat.vmdk"; run gone
+old_copy gone; known; rm "$dest/vm/vm-flat.vmdk"; run gone
 check "a map without its image is set aside and the disk copied" '(( rc == 0 )) && [[ -s $dest/vm/vm-flat.vmdk ]] && aside "*.map"'
+
+# The folder around the images: rsync replaces files there without any map.
+whole() { compgen -G "$dest/.vmfs-recovery/set-aside/*--vm/$1" >/dev/null; }
+first() { run "$@"; echo one > "$dest/vm/small.vmdk"; }
+echo two > "$src/vm/small.vmdk"
+first rsync2 --no-ddrescue; UUID=bbbb-2 run rsync2 --no-ddrescue
+check "rsync does not write over a VM from another datastore" '(( rc == 1 )) && grep -q one "$dest/vm/small.vmdk" && said "another datastore"'
+run rsync2 --no-ddrescue
+check "the same datastore can be copied again" '(( rc == 0 )) && grep -q two "$dest/vm/small.vmdk"'
+first other; UUID=bbbb-2 run other --restart
+check "--restart moves a VM from another datastore aside as a whole" \
+  '(( rc == 0 )) && grep -q one "$dest"/.vmfs-recovery/set-aside/*--vm/vm/small.vmdk && whole "*.map" && grep -q two "$dest/vm/small.vmdk"'
+mkdir -p "$tmp/unknown/vm"; echo one > "$tmp/unknown/vm/small.vmdk"; run unknown
+check "a folder of unknown origin is left alone with --yes" '(( rc == 1 )) && grep -q one "$dest/vm/small.vmdk" && [[ ! -e $dest/vm/vm.vmx ]]'
+answer unknown $'y
+y'
+check "and is used after a yes" '(( rc == 0 )) && grep -q two "$dest/vm/small.vmdk"'
+rm "$src/vm/small.vmdk"
+
+# Two VM names that give the same map name. Only the first may use it.
+mv "$src/vm" "$tmp/vm.keep"; mkdir "$src/SQL Server" "$src/SQL_Server"
+head -c 2097152 /dev/zero | tr '\0' '1' > "$src/SQL Server/SQL Server-flat.vmdk"
+head -c 2097152 /dev/zero | tr '\0' '2' > "$src/SQL_Server/SQL_Server-flat.vmdk"
+run share
+check "two images never share a map" '(( rc == 1 )) && said "share a map" && [[ ! -e $dest/SQL_Server ]] && cmp -s {"$src","$dest"}/"SQL Server/SQL Server-flat.vmdk"'
+run share --vm SQL_Server
+check "nor in a second run" '(( rc == 1 )) && [[ ! -e $dest/SQL_Server ]]'
+run share --vm SQL_Server --restart
+check "--restart does not take the map of an image that is still there" '(( rc == 1 )) && [[ -s $dest/.vmfs-recovery/SQL_Server--SQL_Server-flat.vmdk.map ]]'
+rm -r "$src"/SQL*; mv "$tmp/vm.keep" "$src/vm"
+
+# The first disk takes long enough for something else to change the second .id.
+cp "$src/vm/vm-flat.vmdk" "$src/vm/vm_1-flat.vmdk"
+sed -i '2i for i in "${@: -1:1}"; do d=${i%/*}; for j in "$d"/*.map.id; do [[ $j == "$i.id" ]] || echo destination=/else > "$j"; done; done' "$bin/ddrescue"
+run swapped
+check "the map record is checked again before each disk" '(( rc == 1 )) && said "changed since this run started" && [[ $(ls "$dest"/vm/*-flat.vmdk | wc -l) == 1 ]]'
 finish

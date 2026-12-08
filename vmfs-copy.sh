@@ -86,7 +86,11 @@ while (($#)); do
   esac
 done
 
-MAPDIR=${MAPDIR:-"$DEST/.vmfs-recovery"}
+# Absolute, without a trailing slash, because these paths are compared as text with
+# /proc/mounts and command lines. -s leaves links alone and -m reads nothing.
+norm_path() { realpath -ms -- "$1"; }
+SRC=$(norm_path "$SRC"); DEST=$(norm_path "$DEST")
+MAPDIR=$(norm_path "${MAPDIR:-$DEST/.vmfs-recovery}")
 
 # Interactive menu loop is active if invoked interactively without automated run flags
 MENU_LOOP=0
@@ -151,7 +155,7 @@ return_or_exit() {
     printf '\n'
     hr
     local ans=""
-    read -r -p "  Press [Enter] to return to Main Menu, or 'q' to exit: " ans
+    read -r -p "  Press [Enter] to return to Main Menu, or 'q' to exit: " ans || exit "$code"
     if [[ $ans =~ ^[qQ] ]]; then
       printf '\n  %sExited.%s\n\n' "$DIM" "$R"
       exit "$code"
@@ -247,6 +251,7 @@ mount_state() {
 # Copies running in any window of this distro, one per line. The copier itself
 # counts, because between two disks neither ddrescue nor rsync is running. This
 # script and its subshells share a process group, which tells them from others.
+# The path may contain spaces. "bash -c ..." is skipped: it may have started this one.
 running_copies() {
   local list
   list=$(ps -eo pid=,pgid=,comm=,args= 2>/dev/null) && [[ -n $list ]] \
@@ -255,7 +260,7 @@ running_copies() {
     $1 == me { own = $2 }
     $3 == "rsync" && / --daemon/ { next }
     $3 == "ddrescue" || $3 == "rsync" { print $3 " (pid " $1 ")"; next }
-    $4 ~ /(^|\/)bash$/ && $5 ~ /(^|\/)vmfs-copy\.sh$/ { other[$1] = $2 }
+    $4 ~ /(^|\/)bash$/ && $5 !~ /^-/ && / ([^ ]*\/)?vmfs-copy\.sh( |$)/ { other[$1] = $2 }
     END { for (p in other) if (other[p] != own) print "vmfs-copy.sh (pid " p ")" }' <<<"$list"
 }
 
@@ -318,7 +323,7 @@ fuse_pids_for() {
     [[ -r "$d/cmdline" ]] || continue
     mapfile -d '' -t args 2>/dev/null < "$d/cmdline" || continue
     [[ ${args[0]:-} =~ (^|/)vmfs6?-fuse$ ]] || continue
-    printf '%s\n' "${args[@]:1}" | grep -qxF -- "$p" || continue
+    printf '%s\n' "${args[@]:1}" | grep -qxF -e "$p" -e "$p/" || continue
     printf '%s\n' "${d#/proc/}"
   done
 }
@@ -524,11 +529,6 @@ check_environment_prereqs() {
     info "    To copy to this Linux filesystem on purpose, add --allow-local-dest."
     return 1
   fi
-
-  mkdir -p "$MAPDIR" 2>/dev/null || $SUDO mkdir -p "$MAPDIR" 2>/dev/null || {
-    err "Cannot create mapfile directory '$MAPDIR' (override with --mapdir)"
-    return 1
-  }
   return 0
 }
 
@@ -710,9 +710,30 @@ folder_disk_bytes() {
 }
 
 NAMES=(); SIZES=(); NBIG=(); STATUS=()
+LIST_ERROR=''                     # what went wrong while the datastore root was listed
+
+# No folder is called $TARGET_VM. Another VM is copied only if it is the single one
+# that contains the name, and only after a yes.
+pick_similar_vm() {
+  local d hits=()
+  while IFS= read -r -d '' d; do
+    d=${d##*/}
+    [[ ${d,,} == *"${TARGET_VM,,}"* ]] && hits+=("$d")
+  done < <($SUDO find "$SRC" -mindepth 1 -maxdepth 1 -type d -print0 2>/dev/null)
+  err "No VM folder is called '$TARGET_VM' in '$SRC'."
+  ((${#hits[@]})) || return 1
+  info "    Folders that contain this name:"
+  for d in "${hits[@]}"; do info "      $d"; done
+  if ((${#hits[@]} == 1 && !RESTART)) && confirm "Use '${hits[0]}' instead? [y/N]:" n; then
+    TARGET_VM=${hits[0]}
+    return 0
+  fi
+  info "    Nothing was copied. Give the full folder name with --vm."
+  return 1
+}
 
 scan_datastore() {
-  NAMES=(); SIZES=(); NBIG=(); STATUS=()
+  NAMES=(); SIZES=(); NBIG=(); STATUS=(); LIST_ERROR=''
   ensure_source_ready || return 1
 
   local spin_chars=('⠋' '⠙' '⠹' '⠸' '⠼' '⠴' '⠦' '⠧' '⠇' '⠏')
@@ -721,30 +742,22 @@ scan_datastore() {
 
   local tmp_list; tmp_list=$(mktemp)
   if [[ -n $TARGET_VM ]]; then
-    if [[ -d "$SRC/$TARGET_VM" ]]; then
-      printf '%s\0' "$SRC/$TARGET_VM" > "$tmp_list"
-    else
-      local match
-      match=$($SUDO find "$SRC" -mindepth 1 -maxdepth 1 -type d -iname "*$TARGET_VM*" 2>/dev/null | head -n 1)
-      if [[ -n $match ]]; then
-        TARGET_VM=$(basename "$match")
-        printf '%s\0' "$match" > "$tmp_list"
-      else
-        warn "Target VM '$TARGET_VM' not found in '$SRC'."
-        rm -f "$tmp_list"
-        printf '\033[?25h'
-        return 1
-      fi
+    if ! $SUDO test -d "$SRC/$TARGET_VM"; then
+      printf '\033[?25h'
+      pick_similar_vm || { rm -f "$tmp_list"; return 1; }
     fi
+    printf '%s\0' "$SRC/$TARGET_VM" > "$tmp_list"
   else
-    ($SUDO find "$SRC" -mindepth 1 -maxdepth 1 -type d -print0 2>/dev/null | sort -z > "$tmp_list") &
+    local tmp_err; tmp_err=$(mktemp)
+    ($SUDO find "$SRC" -mindepth 1 -maxdepth 1 -type d -print0 2>"$tmp_err" | sort -z > "$tmp_list") &
     local fpid=$!
     while kill -0 "$fpid" 2>/dev/null; do
       printf '\r  %s%s%s Scanning %s%s%s ...\033[K' "$CY" "${spin_chars[i]}" "$R" "$B" "$SRC" "$R"
       i=$(( (i + 1) % 10 ))
       sleep 0.08
     done
-    wait "$fpid"
+    wait "$fpid" || LIST_ERROR=$(tail -n 5 "$tmp_err" | grep . || printf 'find failed')
+    rm -f "$tmp_err"
   fi
 
   local dir name sz big dsz pct st
@@ -769,6 +782,10 @@ scan_datastore() {
   done < "$tmp_list"
   rm -f "$tmp_list"
   printf '\r\033[K\033[?25h'
+  if [[ -n $LIST_ERROR ]]; then
+    err "Listing '$SRC' returned an error, so folders may be missing below:"
+    info "    ${LIST_ERROR//$'\n'/$'\n'      }"
+  fi
 
   return 0
 }
@@ -926,15 +943,15 @@ configure_options() {
         ;;
       5)
         read -r -p "  Enter new source path (current: $SRC): " val
-        if [[ -n $val ]]; then SRC=$val; ok "Source set to $SRC"; fi
+        if [[ -n $val ]]; then SRC=$(norm_path "$val"); ok "Source set to $SRC"; fi
         ;;
       6)
         read -r -p "  Enter new destination path (current: $DEST): " val
-        if [[ -n $val ]]; then DEST=$val; MAPDIR="$DEST/.vmfs-recovery"; ok "Dest set to $DEST"; fi
+        if [[ -n $val ]]; then DEST=$(norm_path "$val"); MAPDIR="$DEST/.vmfs-recovery"; ok "Dest set to $DEST"; fi
         ;;
       7)
         read -r -p "  Enter new mapdir path (current: $MAPDIR): " val
-        if [[ -n $val ]]; then MAPDIR=$val; ok "Mapdir set to $MAPDIR"; fi
+        if [[ -n $val ]]; then MAPDIR=$(norm_path "$val"); ok "Mapdir set to $MAPDIR"; fi
         ;;
       b|back|q|quit|"")
         break
@@ -992,7 +1009,7 @@ source_uuid() {
     mapfile -d '' -t args 2>/dev/null < "/proc/$pid/cmdline" || return 0
     one=''
     for a in "${args[@]:1}"; do
-      [[ $a == /* && $a != "$SRC" ]] || continue
+      [[ $a == /* && ${a%/} != "$SRC" ]] || continue
       out=$($SUDO blkid -c /dev/null -o export "$a" 2>/dev/null)
       a=$(sed -n 's/^UUID_SUB=//p' <<<"$out"); [[ -n $a ]] || a=$(sed -n 's/^UUID=//p' <<<"$out")
       [[ -n $a ]] || return 0
@@ -1014,6 +1031,54 @@ write_identity() {   # $1 map  $2 identity
   printf '%s\n' "$2" | $SUDO tee "$1.id.tmp" >/dev/null && $SUDO mv -f -- "$1.id.tmp" "$1.id" && return 0
   err "Could not write $1.id"
   return 1
+}
+
+# True while the .id beside a map still describes the copy that is about to start.
+map_is_ours() {   # $1 map  $2 identity
+  local is; is=$($SUDO cat -- "$1.id" 2>/dev/null)
+  if [[ -z $SOURCE_UUID ]]; then is=${is#*$'\n'}; set -- "$1" "${2#*$'\n'}"; fi
+  [[ $is == "$2" ]]
+}
+
+# True when a map belongs to another image that is still there.
+map_is_taken() {   # $1 image  $2 map
+  local at; at=$($SUDO sed -n 's/^destination=//p' "$2.id" 2>/dev/null)
+  [[ -n $at && $at != "$(realpath -m -- "$1")" && ! $at -ef $1 ]] && $SUDO test -s "$2" && $SUDO test -e "$at"
+}
+
+# Maps protect only what ddrescue copies. rsync replaces any file that differs, so
+# each VM folder has its own record of the datastore it came from.
+folder_record() { printf '%s/.vmfs-recovery/%s.folder' "$DEST" "$1"; }
+
+folder_origin() {   # $1 VM -> NEW (nothing there), SAME, OTHER (datastore) or UNKNOWN
+  local rec was name any
+  $SUDO test -e "$DEST/$1" || { printf 'NEW\n'; return; }
+  any=$($SUDO find "$DEST/$1/" ! -type d -print -quit 2>/dev/null) && [[ -z $any ]] && { printf 'NEW\n'; return; }
+  rec=$(folder_record "$1").id
+  was=$($SUDO sed -n 's/^vmfs_uuid=//p' "$rec" 2>/dev/null)
+  name=$($SUDO sed -n 's/^folder=//p' "$rec" 2>/dev/null)
+  if [[ -z $was || -z $SOURCE_UUID || $name != "$1" ]]; then printf 'UNKNOWN\n'
+  elif [[ $was == "$SOURCE_UUID" ]]; then printf 'SAME\n'
+  else printf 'OTHER\n'; fi
+}
+
+# After the images were settled: may rsync write into this folder?
+settle_folder() {   # $1 VM  $2 origin
+  local rec uuid=$SOURCE_UUID; rec=$(folder_record "$1")
+  [[ $2 == SAME ]] && return 0
+  if [[ $2 == UNKNOWN ]]; then
+    if ((CONTINUED)); then   # an image was accepted as coming from the same disk
+      [[ -n $uuid ]] || uuid=$($SUDO sed -n 's/^vmfs_uuid=//p' "$rec.id" 2>/dev/null)
+    else
+      warn "$DEST/$1 already holds files, and it is not known that they came from this datastore."
+      info "    Files that differ from the source will be replaced, except an edited .vmx."
+      if ! confirm "Copy into this folder? [y/N]:" n; then
+        info "    $1 will not be copied. Use another --dest or rename that folder. With ddrescue, --restart moves it aside."
+        return 1
+      fi
+    fi
+  fi
+  write_identity "$rec" "$(printf 'vmfs_uuid=%s\nfolder=%s' "$uuid" "$1")"
 }
 
 # The --adopt-map file meant for this image: it has the name of its map, or its
@@ -1115,17 +1180,22 @@ prepare_image() {   # $1 source image  $2 destination image  $3 map  $4 size
   # The user said it is the same disk, so keep a UUID that cannot be read today.
   a=$($SUDO sed -n 's/^vmfs_uuid=//p' "$from.id" 2>/dev/null)
   [[ -n $SOURCE_UUID ]] || now=${now/vmfs_uuid=/vmfs_uuid=$a}
+  CONTINUED=1
   [[ -z $unsure$other && $from == "$mf" ]] || write_identity "$mf" "$now"
 }
 
-# Moves an image with its map and log into a new folder on the same drive, so
-# the move needs no space and nothing is deleted or overwritten.
 set_aside() {   # $1 image  $2 map
-  local dir f found=()
-  for f in "$1" "$2" "$2.id" "${2%.map}.ddrescue.log"; do $SUDO test -e "$f" && found+=("$f"); done
+  local vm=${1%/*}
+  move_aside "${vm##*/}--${1##*/}" "$1" "$2" "$2.id" "${2%.map}.ddrescue.log"
+}
+
+# Moves old files into a new folder on the same drive, so the move needs no space
+# and nothing is deleted or overwritten.
+move_aside() {   # $1 label  $2.. files or folders, which need not exist
+  local label=$1 dir f found=(); shift
+  for f in "$@"; do $SUDO test -e "$f" && found+=("$f"); done
   ((${#found[@]})) || return 0
-  f=${1%/*}
-  dir="$DEST/.vmfs-recovery/set-aside/$(date +%Y%m%d-%H%M%S)--${f##*/}--${1##*/}"
+  dir="$DEST/.vmfs-recovery/set-aside/$(date +%Y%m%d-%H%M%S)--$label"
   if ! { $SUDO mkdir -p -- "${dir%/*}" && $SUDO mkdir -- "$dir"; }; then
     err "Could not create $dir. Nothing was moved."
     return 1
@@ -1136,7 +1206,7 @@ set_aside() {   # $1 image  $2 map
       return 1
     fi
   done
-  ok "Old files of ${1##*/} were moved to $dir"
+  ok "Old files of $label were moved to $dir"
 }
 
 # Disk images ddrescue handles, largest first, separated by NUL.
@@ -1245,35 +1315,48 @@ sizes_match() {   # $1 source folder  $2 copy  $3.. .vmx files left alone
   ok "File sizes match for all $n file(s). Contents were not compared."
 }
 
-# One copy at a time per destination. The lock file lives in /tmp because flock
+# One copy at a time per destination and per map folder. The lock file lives in /tmp because flock
 # may not work on a Windows drive. It is created without following links and then
 # only opened for reading, so a run as root and a run through sudo can share it.
-LOCK_FD=''
-lock_dest() {
-  local f procs
-  command -v flock >/dev/null 2>&1 || { err "flock not found. Install it first: sudo apt install util-linux"; return 1; }
-  f="/tmp/vmfs-copy-$(realpath -m -- "$DEST" | cksum | cut -d' ' -f1).lock"
+LOCK_FDS=()
+lock_path() {   # $1 = folder
+  local f fd
+  f=$(realpath -m -- "$1"); f="/tmp/vmfs-copy-$(cksum <<<"${f,,}" | cut -d' ' -f1).lock"
   ( umask 022; set -C; : > "$f" ) 2>/dev/null
-  if [[ ! -f $f || -L $f ]] || ! exec {LOCK_FD}<"$f"; then
+  if [[ ! -f $f || -L $f ]] || ! exec {fd}<"$f"; then
     err "Cannot open the lock file $f, so it is not certain that no other copy is running."
     return 1
   fi
+  LOCK_FDS+=("$fd")
+  flock -n "$fd" && return 0
+  err "Another copy to '$1' is running. Nothing was started."
+  return 1
+}
+
+lock_dest() {
+  local procs
+  command -v flock >/dev/null 2>&1 || { err "flock not found. Install it first: sudo apt install util-linux"; return 1; }
+  lock_path "$DEST" || { unlock_dest; return 1; }
+  [[ $MAPDIR == "$DEST" ]] || lock_path "$MAPDIR" || { unlock_dest; return 1; }
   # A ddrescue started by hand, or left behind by a closed window, has no lock.
   procs=$(ps -eo pid=,pgid=,comm=,args= 2>/dev/null | awk '$3 == "ddrescue"')
-  if ! flock -n "$LOCK_FD" || [[ $procs == *" $DEST/"* ]]; then
+  if [[ $procs == *" $DEST/"* ]]; then
     unlock_dest
     err "Another copy to '$DEST' is running. Nothing was started."
     return 1
   fi
 }
-unlock_dest() { exec {LOCK_FD}<&-; }
+unlock_dest() { local fd; for fd in "${LOCK_FDS[@]}"; do exec {fd}<&-; done; LOCK_FDS=(); }
 
 # Execute copy for the given array of indices in SEL
 execute_copy() {
   local count=0
   local DONE=() LOSSY=() FAILED=() BIG=()
-  local -A REFUSED=() USED=()
-  local SOURCE_UUID='' ASIDE=0
+  local -A REFUSED=() USED=() CLAIMED=()
+  local SOURCE_UUID='' ASIDE=0 CONTINUED origin key
+  # Every listed folder was chosen, but the list itself may lack some.
+  local partial=0
+  [[ -n $LIST_ERROR && ${#SEL[@]} -eq ${#NAMES[@]} ]] && partial=1
 
   if ((RESTART && !USE_DDRESCUE)); then
     err "--restart is for images copied with ddrescue, which is missing or switched off."
@@ -1317,14 +1400,17 @@ execute_copy() {
 
   if ((DRY_RUN)); then
     printf '\n'
-    warn "[DRY-RUN] Simulation complete. No bytes written to destination drive."
-    return 0
+    info "Dry run finished. No files were copied, and old maps and folders were not checked."
+    return $partial
   fi
 
   if ! ((ASSUME_YES)); then
     printf '\n'
     local go=""
-    read -r -p "  Start copy now? [Y/n]: " go
+    if ! read -r -p "  Start copy now? [Y/n]: " go && [[ -z $go ]]; then
+      err "No answer could be read, so nothing was copied. Use --yes to copy without questions."
+      return 1
+    fi
     if [[ $go =~ ^[nN] ]]; then info "Copy cancelled by operator."; return 0; fi
   fi
 
@@ -1334,16 +1420,58 @@ execute_copy() {
     err "Destination '$DEST' is no longer on a mounted drive. Nothing was written."
     return 1
   fi
+  if ! $SUDO mkdir -p -- "$MAPDIR" "$DEST/.vmfs-recovery"; then
+    unlock_dest
+    err "Cannot create the map folder '$MAPDIR'. Choose another with --mapdir."
+    return 1
+  fi
 
   # Settle every image before the first long copy starts.
   SOURCE_UUID=$(source_uuid)
-  [[ -n $SOURCE_UUID ]] || ((!USE_DDRESCUE)) \
-    || info "The datastore UUID could not be read, so a later run will ask before it continues these images."
+  [[ -n $SOURCE_UUID ]] \
+    || info "The datastore UUID could not be read, so a later run will ask before it continues these copies."
   for i in "${SEL[@]}"; do
     local name=${NAMES[i-1]}
+    # A Windows drive does not tell "VM" from "vm".
+    key="$DEST/${name,,}"
+    if [[ -n ${CLAIMED[$key]:-} ]]; then
+      err "$name differs from another selected folder only in upper and lower case. Copy it to another --dest."
+      REFUSED[$name]=1; continue
+    fi
+    CLAIMED[$key]=1
     mapfile -d '' -t BIG < <(big_images "$SRC/$name")
+
+    origin=$(folder_origin "$name"); CONTINUED=0
+    if ((RESTART)) && [[ $origin == OTHER || $origin == UNKNOWN ]] && [[ -z ${RESTARTED[$DEST/$name]:-} ]]; then
+      info "$DEST/$name is not known to come from this datastore, so the whole folder is moved aside."
+      local old=("$DEST/$name" "$(folder_record "$name").id")
+      for f in "${BIG[@]}"; do
+        mapf=$(map_path "$name" "${f##*/}")
+        map_is_taken "$DEST/$name/${f##*/}" "$mapf" || old+=("$mapf" "$mapf.id" "${mapf%.map}.ddrescue.log")
+      done
+      if ! move_aside "$name" "${old[@]}"; then REFUSED[$name]=1; continue; fi
+      origin=NEW
+    fi
+    ((RESTART)) && RESTARTED[$DEST/$name]=1
+    if [[ $origin == OTHER ]]; then
+      err "$DEST/$name holds a VM from another datastore. It was left alone."
+      info "    vmfs_uuid was $($SUDO sed -n 's/^vmfs_uuid=//p' "$(folder_record "$name").id") and is now $SOURCE_UUID"
+      info "    Use another --dest and --mapdir to keep both copies, or --restart to move the old folder aside."
+      REFUSED[$name]=1; continue
+    fi
+
     for f in "${BIG[@]}"; do
       mapf=$(map_path "$name" "${f##*/}")
+      # Spaces become underscores in a map name, so two images can share one.
+      if [[ -n ${CLAIMED[${mapf,,}]:-} ]]; then
+        err "$name/${f##*/} would share a map with another selected image. Copy it alone, to another --dest and --mapdir."
+        REFUSED[$name]=1; continue
+      fi
+      CLAIMED[${mapf,,}]=1
+      if ((RESTART)) && map_is_taken "$DEST/$name/${f##*/}" "$mapf"; then
+        err "$mapf belongs to another image that is still there. Copy $name to another --dest and --mapdir."
+        REFUSED[$name]=1; continue
+      fi
       if ((RESTART)) && [[ -z ${RESTARTED[$mapf]:-} ]]; then
         if set_aside "$DEST/$name/${f##*/}" "$mapf"; then RESTARTED[$mapf]=1; else REFUSED[$name]=1; continue; fi
       fi
@@ -1358,6 +1486,7 @@ execute_copy() {
       info "    Use ddrescue and the same --big-mb as before, or move the image and $mapf away."
       REFUSED[$name]=1
     done < <($SUDO find "$SRC/$name" -maxdepth 1 -type f -name '*.vmdk' -print0 2>/dev/null)
+    [[ -n ${REFUSED[$name]:-} ]] || settle_folder "$name" "$origin" || REFUSED[$name]=1
   done
   for f in "${ADOPT[@]}"; do
     [[ -n ${USED[$f]:-} ]] && continue
@@ -1393,8 +1522,13 @@ execute_copy() {
         local fname; fname=$(basename "$f")
         local total; total=$($SUDO stat -c %s "$f")
         mapf=$(map_path "$name" "$fname")
-        copy_big "$f" "$ddir/$fname" "$mapf" "$total" "$fname"
-        case $? in 0) ;; 2) folder_lossy=1 ;; *) folder_rc=1 ;; esac
+        if map_is_ours "$mapf" "$(identity "$f" "$ddir/$fname" "$total")"; then
+          copy_big "$f" "$ddir/$fname" "$mapf" "$total" "$fname"
+          case $? in 0) ;; 2) folder_lossy=1 ;; *) folder_rc=1 ;; esac
+        else
+          err "$fname was not copied: $mapf.id or the source changed since this run started."
+          folder_rc=1
+        fi
         EXCL+=(--exclude="/$(rsync_literal "$fname")")
       done
     else
@@ -1435,7 +1569,8 @@ execute_copy() {
   info "Run ${CY}./verify-staged.sh${R} next to audit descriptors, MBR/GPT headers, and VM configuration."
   printf '\n'
 
-  ((${#FAILED[@]})) && return 1
+  ((partial)) && err "The folder list was not complete, so VMs may be missing from this copy."
+  ((${#FAILED[@]} || partial)) && return 1
   ((${#LOSSY[@]}))  && return 3
   return 0
 }
@@ -1452,7 +1587,8 @@ do_interactive_selection() {
   local reply=""
   local prompt_default="q"
   if ((N == 1)); then prompt_default="1"; fi
-  read -r -p "  Select folders [e.g. 1 3, 1-3, all, q] (default: $prompt_default): " reply
+  read -r -p "  Select folders [e.g. 1 3, 1-3, all, q] (default: $prompt_default): " reply \
+    || [[ -n $reply ]] || { err "No answer could be read, so nothing was copied."; return 1; }
   reply=${reply:-$prompt_default}
   if [[ $reply == q || $reply == quit ]]; then info "Cancelled."; return 0; fi
   reply=${reply//,/ }
@@ -1500,8 +1636,9 @@ do_dry_run() {
   if ((N == 0)); then DRY_RUN=$prev_dry; return 1; fi
   SEL=()
   for ((i=1; i<=N; i++)); do SEL+=("$i"); done
-  execute_copy
+  execute_copy; local rc=$?
   DRY_RUN=$prev_dry
+  return $rc
 }
 
 #------------------------------------------------------------------------------
@@ -1532,7 +1669,7 @@ while true; do
 
   choice=""
   printf '\n'
-  read -r -p "  Select an option [1-7, Q]: " choice
+  read -r -p "  Select an option [1-7, Q]: " choice || [[ -n $choice ]] || exit 1
   choice=${choice:-1}
 
   case ${choice,,} in

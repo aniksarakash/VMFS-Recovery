@@ -30,11 +30,37 @@ check "--allow-local-dest accepts it" '(( rc == 0 ))'
 FREE=1000 run full
 check "too little space stops an unattended copy" '(( rc != 0 )) && [[ ! -e $dest/vm ]]'
 
-mkdir -p "$tmp/edited/vm"; echo 'memSize = "4096"' > "$tmp/edited/vm/vm.vmx"; echo '# mine' >> "$tmp/edited/vm/vm.vmx"
-run edited
+run edited; echo '# mine' >> "$dest/vm/vm.vmx"; run edited
 check "an edited .vmx survives a second run" '(( rc == 0 )) && grep -q mine "$dest/vm/vm.vmx"'
 run edited --refresh-vmx
 check "--refresh-vmx replaces it" '! grep -q mine "$dest/vm/vm.vmx"'
+
+run dry --dry-run
+check "a dry run leaves the destination empty" '(( rc == 0 )) && [[ -z $(ls -A "$dest") ]]'
+mkdir "$tmp/moved"; menu --menu <<<$'7\n6\n'"$tmp/moved"$'\nb\n1\ny'
+check "a destination set in the menu gets its map folder" '[[ -s $tmp/moved/vm/vm-flat.vmdk && -s $tmp/moved/.vmfs-recovery/vm--vm-flat.vmdk.map ]]'
+mkdir "$tmp/eof"; dest="$tmp/eof"; menu --menu </dev/null
+check "a menu without input ends, and nothing is copied" '(( rc == 1 )) && [[ ! -e $dest/vm ]]'
+menu --all </dev/null
+check "a missing answer is not a yes" '(( rc == 1 )) && [[ ! -e $dest/vm ]] && said "No answer"'
+
+mkdir "$src/A-vm"; echo a > "$src/A-vm/a.vmx"
+run exact --vm vm
+check "--vm takes the folder with that exact name" '(( rc == 0 )) && [[ -e $dest/vm && ! -e $dest/A-vm ]]'
+run part --vm A-
+check "a partial name is refused with --yes" '(( rc == 1 )) && said "A-vm" && [[ ! -e $dest/A-vm ]]'
+answer part $'y\ny' --vm A-
+check "and used after a yes" '(( rc == 0 )) && [[ -e $dest/A-vm && ! -e $dest/vm ]]'
+answer many $'y\ny' --vm m
+check "two folders that contain the name are refused" '(( rc == 1 )) && [[ ! -e $dest/vm ]]'
+cat > "$bin/find" <<STUB
+#!/usr/bin/env bash
+"$(command -v find)" "\$@"; rc=\$?
+[[ "\$*" == "$src -mindepth 1 -maxdepth 1 -type d -print0" ]] && { echo "find: 'SQL': Input/output error" >&2; exit 1; }
+exit \$rc
+STUB
+chmod +x "$bin/find"; run listing; rm "$bin/find"
+check "an error in the folder list ends with exit code 1" '(( rc == 1 )) && said "SQL.: Input/output error" && [[ -e $dest/vm ]]'
 
 check "no mount tool was called" '[[ ! -e $tmp/unexpected ]]'
 finish

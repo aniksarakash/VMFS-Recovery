@@ -113,6 +113,11 @@ answer() {
   out=$(PATH="$bin:$PATH" LAST_BLOCK=${LAST_BLOCK:-+} DEST_ON=${DEST_ON:-/mnt/d} \
     bash "$tmp/asking.sh" --src "$src" --dest "$dest" --all --no-sudo --big-mb 2 "$@" <<<"$a" 2>&1); rc=$?
 }
+# Without --yes or --all, to $dest. Standard input comes from the caller.
+menu() {
+  out=$(PATH="$bin:$PATH" LAST_BLOCK=+ DEST_ON=/mnt/d timeout 60 \
+    bash "$script" --src "$src" --dest "$dest" --no-sudo --big-mb 2 "$@" 2>&1); rc=$?
+}
 check() { if eval "$2"; then echo "ok    $1"; else echo "FAIL  $1"; fails=$((fails+1)); fi; }
 said()  { grep -qE "$1" <<<"$out"; }
 finish() { (( fails == 0 )) && echo "All passed." || { echo "$fails failed."; exit 1; }; }
