@@ -1417,7 +1417,8 @@ execute_copy() {
     err "Destination '$DEST' is no longer on a mounted drive. Nothing was written."
     return 1
   fi
-  if ! $SUDO mkdir -p -- "$MAPDIR" "$DEST/.vmfs-recovery"; then
+  # Without sudo first: the ddrescue log in there is opened as the normal user.
+  if ! mkdir -p -- "$MAPDIR" "$DEST/.vmfs-recovery" 2>/dev/null && ! $SUDO mkdir -p -- "$MAPDIR" "$DEST/.vmfs-recovery"; then
     unlock_dest
     err "Cannot create the map folder '$MAPDIR'. Choose another with --mapdir."
     return 1
