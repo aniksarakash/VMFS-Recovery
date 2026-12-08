@@ -13,17 +13,14 @@
 # Get-PnpDevice (PnP), and usbipd. Supports enclosures in UAS, USB Mass Storage,
 # and raw/unloaded media states (such as Realtek RTL9210 and ASMedia bridges).
 #
-#   .\vmfs-attach.ps1                      # detect + interactive, offline + attach
-#   .\vmfs-attach.ps1 -Mount               # also mount VMFS6 inside WSL
-#   .\vmfs-attach.ps1 -Mount -Inspect      # mount + select & view contents with visual effects
-#   .\vmfs-attach.ps1 -Inspect             # select and view datastore contents & VM details
-#   .\vmfs-attach.ps1                      # interactive command-line dashboard with all options
-#   .\vmfs-attach.ps1 -Mount               # detect + offline + attach + mount VMFS6
-#   .\vmfs-attach.ps1 -Mount -Inspect      # mount + select & view contents with visual effects
-#   .\vmfs-attach.ps1 -Inspect             # select and view datastore contents & VM details
-#   .\vmfs-attach.ps1 -Test                # verify VMFS6 filesystem health, metadata & readability
+#   .\vmfs-attach.ps1                      # menu
+#   .\vmfs-attach.ps1 -Mount               # take the disk offline, attach it to WSL, mount VMFS6
+#   .\vmfs-attach.ps1 -Mount -Inspect      # the same, then show folders, sizes and VM settings
+#   .\vmfs-attach.ps1 -Inspect             # show them for a mounted datastore; exits 1 if it cannot be read
+#   .\vmfs-attach.ps1 -Test                # read a sample of the mounted datastore; exits 1 if it fails or cannot run
 #   .\vmfs-attach.ps1 -Cycle               # full cycle: unmount, detach, re-attach, mount & test
-#   .\vmfs-attach.ps1 -Detach              # reverse it: unmount, detach, online (with re-test option)
+#   .\vmfs-attach.ps1 -Detach              # reverse it: unmount, detach; the disk stays offline in Windows
+#   .\vmfs-attach.ps1 -Detach -Online      # also bring the disk online, after a question
 #   .\vmfs-attach.ps1 -Detach -Test        # detach and immediately re-attach to test filesystem
 #   .\vmfs-attach.ps1 -BusId 1-7 -Mount -Yes
 #   .\vmfs-attach.ps1 -DiskNumber 1 -Mount
@@ -41,9 +38,10 @@ param(
   [string] $Src  = '/mnt/vmfs',         # where to mount the datastore inside WSL
   [string] $Dest = '/mnt/d',            # destination drive, used in the closing hint
   [switch] $Mount,                      # also run vmfs6-fuse
-  [switch] $Detach,                     # undo: unmount, usbipd detach, online disk
+  [switch] $Detach,                     # undo: unmount, usbipd detach; the disk stays offline
+  [switch] $Online,                     # with -Detach: bring the disk online, after a question
   [Alias('Check', 'TestFs')]
-  [switch] $Test,                       # test VMFS filesystem health, metadata & readability
+  [switch] $Test,                       # sample reads from the mounted datastore; exit 1 if they fail or cannot run
   [Alias('Reattach', 'Reset', 'DetachAndTest')]
   [switch] $Cycle,                      # full cycle: unmount, detach, re-attach, mount & test
   [Alias('View', 'Tree', 'Browse')]
@@ -51,12 +49,16 @@ param(
   [Alias('Interactive', 'Dashboard')]
   [switch] $Menu,                       # display interactive graphical dashboard
   [string] $SelectVm,                   # target a specific VM folder for detailed inspection
+  [switch] $Force,                      # with -Detach: detach although a copy runs or the unmount failed
   [switch] $Yes,                        # no prompts
   [switch] $DryRun,                     # print actions, execute none
   [int]    $TimeoutSec = 90
 )
 
 $ErrorActionPreference = 'Continue'
+
+# A trailing slash would make a mounted path look unmounted.
+$Src = $Src -replace '(?<=.)/+$', ''
 
 #------------------------------------------------------------------------------
 # Presentation. Same vocabulary as vmfs-copy.sh so the two read as one tool.
@@ -194,32 +196,153 @@ function WslScript ([string] $Script) {
   } finally { Remove-Item $tmp -ErrorAction SilentlyContinue }
 }
 
+# LIVE, FREE (not mounted), STALE (reads return an error) or BUSY. vmfs6-fuse
+# answers one request at a time and retries bad sectors, so a slow answer is
+# normal during a rescue. Anything that is not clearly an error counts as BUSY.
 function Get-MountState ([string] $Path) {
-  $r = @(Wsl "grep -q -- ' $Path ' /proc/self/mountinfo && echo INTAB || echo NOTAB; ls -1 -- '$Path' >/dev/null 2>&1 && echo SERVING || echo DEAD")
-  $t = ($r -join ' ')
-  if ($t -match 'INTAB') {
-    if ($t -match 'SERVING') { return 'LIVE' }
-    return 'STALE'
-  }
-  return 'FREE'
+  $sh = @'
+grep -qF -- ' __PATH__ ' /proc/self/mountinfo || { echo NOTAB; exit 0; }
+timeout 8 ls -1 -- '__PATH__' >/dev/null 2>&1
+echo "LS=$?"
+'@
+  $t = (@(WslScript ($sh -replace '__PATH__', $Path)) -join ' ')
+  if ($t -match 'NOTAB')     { return 'FREE' }
+  if ($t -match 'LS=0\b')    { return 'LIVE' }
+  if ($t -match 'LS=[12]\b') { return 'STALE' }
+  return 'BUSY'
 }
 
-function Clear-StaleMount ([string] $Path) {
-  Wsl "pkill -f '[v]mfs6-fuse .*$Path' 2>/dev/null; pkill -f '[v]mfs-fuse .*$Path' 2>/dev/null; exit 0" | Out-Null
-  Wsl "fusermount -u -- '$Path' 2>/dev/null || umount -l -- '$Path' 2>/dev/null || umount -f -- '$Path' 2>/dev/null; exit 0" | Out-Null
+# Copies running in any window of this distro. The copier itself counts, because
+# between two disks neither ddrescue nor rsync is running.
+function Get-RunningCopy {
   $sh = @'
-for d in /proc/[0-9]*; do
-  [ -d "$d" ] || continue
-  p="${d#/proc/}"
-  if grep -q " __PATH__ " "$d/mountinfo" 2>/dev/null; then
-    nsenter -t "$p" -m -- fusermount -u -- '__PATH__' 2>/dev/null || nsenter -t "$p" -m -- umount -l -- '__PATH__' 2>/dev/null || true
-  fi
-done
+timeout 10 ps -eo pid=,comm=,args= 2>/dev/null | awk '
+  $2 == "rsync" && / --daemon/ { next }
+  $2 == "ddrescue" || $2 == "rsync" { print "COPY " $2 " (pid " $1 ")"; next }
+  $3 ~ /(^|\/)bash$/ && $4 !~ /^-/ && / ([^ ]*\/)?vmfs-copy\.sh( |$)/ { print "COPY vmfs-copy.sh (pid " $1 ")" }'
+[ "${PIPESTATUS[0]}" = 0 ] && echo SCANNED
 '@
-  $sh = $sh -replace '__PATH__', $Path
-  WslScript $sh | Out-Null
-  Start-Sleep -Milliseconds 300
-  Wsl "mkdir -p -- '$Path' 2>/dev/null; exit 0" | Out-Null
+  $lines = @(WslScript $sh | ForEach-Object { "$_".Trim() })
+  foreach ($l in $lines) { if ($l -match '^COPY (.+)$') { $Matches[1] } }
+  if ($lines -notcontains 'SCANNED') { 'unknown, because the WSL process list could not be read' }
+}
+
+function Show-RunningCopy ([string[]] $Copies) {
+  Bad "A copy may be using the datastore: $($Copies -join ', ')."
+  Inf '  Let it finish, or stop it in its own window. Close the copier if it is only'
+  Inf '  showing its menu. A stopped ddrescue copy continues from its map next time.'
+}
+
+# Unmounts without forcing anything. Returns $true once nothing serves the path.
+function Dismount-Datastore ([string] $Path) {
+  $sh = @'
+in_table() { grep -qF -- ' __PATH__ ' /proc/self/mountinfo; }
+if in_table; then
+  timeout 20 fusermount -u -- '__PATH__' 2>/dev/null || timeout 20 umount -- '__PATH__' 2>/dev/null
+fi
+in_table && { echo HELD; exit 0; }
+for i in 1 2 3 4 5; do
+  pgrep -f 'vmfs6*-fuse .* __PATH__( |$)' >/dev/null; rc=$?
+  [ "$rc" = 1 ] && { echo GONE; exit 0; }
+  sleep 1
+done
+[ "$rc" = 0 ] && echo SERVED
+'@
+  $t = (@(WslScript ($sh -replace '__PATH__', $Path)) -join ' ')
+  if ($t -match 'GONE') { Ok "$Path is not mounted."; return $true }
+  if ($t -match 'SERVED') {
+    Bad "vmfs6-fuse still serves $Path, probably from another WSL window."
+    Inf "  In that window:  $DIM sudo umount $Path$RS"
+  } elseif ($t -match 'HELD') {
+    Bad "$Path is still mounted, so something is holding it open."
+    Inf "  Find it:  $DIM wsl -u root -- lsof +f -- $Path$RS"
+    Inf "  ${DIM}A shell sitting inside the mount is a common cause.$RS"
+  } else {
+    Bad "Could not tell whether $Path was unmounted."
+  }
+  return $false
+}
+
+# $true when the drive may be detached: no copy running and nothing mounted.
+function Test-ReadyToDetach ([string] $Path, [bool] $Forced, [bool] $PlanOnly) {
+  $copies = @(Get-RunningCopy)
+  $ready  = $false
+  if ($copies.Count)  { Show-RunningCopy $copies }
+  elseif ($PlanOnly)  { Note "would unmount $Path if it is mounted"; $ready = $true }
+  else                { $ready = Dismount-Datastore $Path }
+
+  if ($ready) { return $true }
+  if ($PlanOnly) { Note 'A real run would stop here unless -Force is given.'; return $true }
+  if ($Forced) { Note '-Force: detaching anyway. Whatever is reading the drive will get errors.'; return $true }
+  Bad 'The drive was not detached.'
+  Inf "  ${DIM}To detach it anyway, use -Detach -Force. A running copy will fail.$RS"
+  return $false
+}
+
+# Takes an old mount away so the path can be mounted again. It needs a yes, which
+# -Yes does not give, and never goes ahead during a copy. -Force does not change that.
+# A mount that still works (-Live) may be in use, so it is not forced off.
+function Clear-OldMount ([string] $Path, [switch] $Live) {
+  $copies = @(Get-RunningCopy)
+  if ($copies.Count) { Show-RunningCopy $copies; return $false }
+  if ((Ask "No copy is running. Unmount ${Path}? [y/N]" 'n') -notmatch '^[yY]') {
+    Note "Left $Path as it was. To unmount it yourself:"
+    Inf "     $DIM wsl -u root -- umount $Path$RS"
+    return $false
+  }
+  $copies = @(Get-RunningCopy)
+  if ($copies.Count) { Show-RunningCopy $copies; return $false }
+  if ($Live) { return (Dismount-Datastore $Path) }
+  $sh = @'
+timeout 20 fusermount -u -- '__PATH__' 2>/dev/null || umount -l -- '__PATH__' 2>/dev/null || umount -f -- '__PATH__' 2>/dev/null
+sleep 0.3
+pkill -f 'vmfs6*-fuse .* __PATH__( |$)'
+sleep 0.3
+mkdir -p -- '__PATH__' 2>/dev/null
+'@
+  WslScript ($sh -replace '__PATH__', $Path) | Out-Null
+  return ((Get-MountState $Path) -eq 'FREE')
+}
+
+# When a Windows drive drops off, /mnt/d stays behind as a plain Linux folder that
+# lists and answers df like a drive, so ask what is mounted there.
+# READY, SLOW, DEAD (mounted, errors), NONE (plain folder) or OTHER (not a Windows drive)
+function Get-DriveMountState ([string] $Root) {
+  $sh = @'
+f=$(findmnt -n -r -o TARGET,FSTYPE --target '__ROOT__' 2>/dev/null | tail -n1)
+case "$f" in
+  '__ROOT__ 9p'|'__ROOT__ drvfs'|'__ROOT__ virtiofs') ;;
+  '__ROOT__ '*) echo OTHER; exit 0 ;;
+  *) echo NONE; exit 0 ;;
+esac
+timeout 8 df -B1 -- '__ROOT__' >/dev/null 2>&1
+case $? in 0) echo READY ;; 124) echo SLOW ;; *) echo DEAD ;; esac
+'@
+  $t = (@(WslScript ($sh -replace '__ROOT__', $Root)) -join ' ')
+  if ($t -cmatch '\b(READY|SLOW|DEAD|NONE|OTHER)\b') { return $Matches[1] }
+  return 'UNKNOWN'
+}
+
+function Test-Destination ([string] $Path) {
+  if ($Path -notmatch '^/mnt/([A-Za-z])(/|$)') {
+    Note "Destination $Path is not a Windows drive under /mnt, so it was not checked."
+    return $false
+  }
+  $root   = "/mnt/$($Matches[1])"
+  $letter = "$($Matches[1].ToUpper()):"
+  $state  = Get-DriveMountState $root
+  if ($state -eq 'NONE' -and @(Get-RunningCopy).Count -eq 0) {
+    WslScript "mkdir -p '$root'; mount -t drvfs '$letter' '$root'" | Out-Null
+    $state = Get-DriveMountState $root
+  }
+  if ($state -eq 'READY') { Ok "Windows drive $letter is mounted at $root."; return $true }
+  Bad "Windows drive $letter is not ready at $root in WSL ($($state.ToLower()))."
+  Inf '  Do not copy there yet. Without the drive, files go into the WSL virtual disk.'
+  if ($state -eq 'DEAD') {
+    Inf '  It is mounted but returns errors, and was left alone. If nothing uses it, in WSL:'
+    Inf "     $DIM sudo umount $root && sudo mount -t drvfs $letter $root$RS"
+  }
+  return $false
 }
 
 function Get-DriveIdentity ([string] $Base) {
@@ -260,43 +383,84 @@ echo "SYS_REV=$(cat /sys/block/__BASE__/device/rev 2>/dev/null)"
   }
 }
 
-function Get-ShellSessions ([string] $Path) {
-  $sh = @'
-mine=$(readlink /proc/self/ns/mnt)
-for d in /proc/[0-9]*; do
-  c=$(tr '\000' ' ' < "$d/cmdline" 2>/dev/null)
-  case "$c" in *bash*|*zsh*|*fish*|*dash*) : ;; *) continue ;; esac
-  n=$(readlink "$d/ns/mnt" 2>/dev/null)
-  [ -n "$n" ] || continue
-  [ "$n" = "$mine" ] && continue
-  pid="${d#/proc/}"
-  if nsenter -t "$pid" -m -- ls -1 "__PATH__" >/dev/null 2>&1; then s=SEES; else s=BLIND; fi
-  echo "$n|$s|$pid|$(echo "$c" | cut -c1-48)"
-done | awk -F'|' '!seen[$1]++'
-'@
-  $sh = $sh -replace '__PATH__', $Path
-  $out = @()
-  foreach ($l in @(WslScript $sh)) {
-    $t = "$l".Trim()
-    if ($t -notmatch '^mnt:\[') { continue }
-    $f = $t -split '\|', 4
-    if ($f.Count -lt 4) { continue }
-    $out += [pscustomobject]@{ Ns = $f[0]; State = $f[1]; Pid = $f[2]; Cmd = $f[3] }
+# Sets the Windows read-only flag and reports only what Windows says afterwards.
+# Windows may refuse this for removable media. The flag protects the disk while
+# Windows holds it, not while WSL does.
+function Protect-WindowsDisk ([int] $Number) {
+  $null = Invoke-Step "set disk $Number read-only in Windows" { Set-Disk -Number $Number -IsReadOnly $true -ErrorAction Stop }
+  if ($DryRun) { return $true }
+  $d = Get-Disk -Number $Number -ErrorAction SilentlyContinue
+  if ($d -and $d.IsReadOnly) {
+    Ok "Windows reports disk $Number as read-only."
+    Inf "  ${DIM}To clear that later:  Set-Disk -Number $Number -IsReadOnly `$false$RS"
+    return $true
   }
-  return $out
+  Note "Windows does not report disk $Number as read-only, so Windows could write to it while it is online."
+  return $false
 }
 
-function Add-MountToSession ([string] $TargetPid, [string] $Dev, [string] $Path) {
-  Wsl "nsenter -t $TargetPid -m -- fusermount -u -- '$Path' 2>/dev/null || nsenter -t $TargetPid -m -- umount -l -- '$Path' 2>/dev/null; exit 0" | Out-Null
-  Wsl "nsenter -t $TargetPid -m -- mkdir -p -- '$Path' 2>&1; exit 0" | Out-Null
-  $out = Wsl "nsenter -t $TargetPid -m -- vmfs6-fuse '$Dev' '$Path' 2>&1; exit 0"
-  $seen = $false
-  for ($i = 0; $i -lt 12; $i++) {
-    $chk = "$(Wsl "nsenter -t $TargetPid -m -- ls -1 '$Path' >/dev/null 2>&1 && echo SEES || echo BLIND")"
-    if ($chk -match 'SEES') { $seen = $true; break }
-    Start-Sleep -Milliseconds 500
+# Makes Linux refuse ordinary writes to the disk and its partitions. Only for a USB
+# disk: the search by size could also match a WSL virtual disk.
+function Protect-WslDisk ([string] $Name) {
+  $sh = @'
+case "$(readlink -f '/sys/block/__NAME__')" in */usb[0-9]*) ;; *) echo NOTUSB; exit 0 ;; esac
+for n in $(lsblk -ln -o NAME '/dev/__NAME__' 2>/dev/null); do
+  blockdev --setro "/dev/$n" 2>/dev/null
+  echo "RO $n=$(blockdev --getro "/dev/$n" 2>/dev/null)"
+done
+'@
+  $lines = @(WslScript ($sh -replace '__NAME__', $Name) | ForEach-Object { "$_".Trim() })
+  if ($lines -contains 'NOTUSB') {
+    Note "/dev/$Name does not look like a USB disk, so it was not set read-only. Check that it is the right one."
+    return $false
   }
-  return @{ Ok = $seen; Out = $out }
+  $all = @($lines -match '^RO ')
+  $bad = @($all -notmatch '=1$' | ForEach-Object { $_ -replace '^RO (.*)=.*$', '/dev/$1' })
+  if ($all.Count -and -not $bad.Count) {
+    Ok "Linux reports /dev/$Name and its partitions as read-only."
+    return $true
+  }
+  Note "Could not confirm read-only in WSL for $(if ($bad.Count) { $bad -join ', ' } else { "/dev/$Name" })."
+  Inf "  ${DIM}vmfs6-fuse still opens the disk read-only, but nothing stops another command.$RS"
+  return $false
+}
+
+# USB disks that Windows holds offline. After a detach they take a moment to return.
+function Get-OfflineUsbDisk ([int] $Number, [int] $Tries = 10) {
+  for ($i = 0; $i -lt $Tries; $i++) {
+    if ($i) { Start-Sleep -Seconds 1 }
+    $off = @(Get-Disk -ErrorAction SilentlyContinue | Where-Object {
+      $_.IsOffline -and $_.BusType -eq 'USB' -and ($Number -lt 0 -or $_.Number -eq $Number) })
+    if ($off.Count) { return $off }
+  }
+}
+
+# Brings one disk online, only after a question that names it. -Yes skips the
+# question only when the disk was chosen with -DiskNumber.
+function Invoke-DiskOnline ([object[]] $Disks, [int] $Number) {
+  if ($Disks.Count -gt 1) {
+    $pick  = Ask 'Bring which disk online? Disk number, or Enter for none' 'none'
+    $Disks = @($Disks | Where-Object { "$($_.Number)" -eq "$pick" })
+  }
+  if ($Disks.Count -ne 1) { Bad 'No disk was chosen, so none was brought online.'; return $false }
+  $d = $Disks[0]
+  $name = "disk $($d.Number) ($($d.FriendlyName), $(Human $d.Size))"
+  if (-not $DryRun -and -not ($Yes -and $Number -ge 0)) {
+    Note 'If this is the source drive, keep it offline until the copies have been checked.'
+    if ((Ask "Bring $name online in Windows? [y/N]" 'n') -notmatch '^[yY]') {
+      Note "Left $name offline."
+      if ($Yes) { Inf "  ${DIM}With -Yes, name the disk with -DiskNumber.$RS" }
+      return $false
+    }
+  }
+  if (-not (Protect-WindowsDisk $d.Number)) {
+    Bad "Left $name offline, because it would be writable. To bring it online anyway:"
+    Inf "     $DIM Set-Disk -Number $($d.Number) -IsOffline `$false$RS"
+    return $false
+  }
+  if (-not (Invoke-Step "bring $name online" { Set-Disk -Number $d.Number -IsOffline $false -ErrorAction Stop })) { return $false }
+  OkDid "Brought $name online. Do not format it or let Windows repair it."
+  return $true
 }
 
 function Get-UsbDiskMap {
@@ -414,12 +578,18 @@ function Get-EnclosureFromTable {
 #==============================================================================
 # Command Line Visual Effects: Datastore Content & Storage Inspector
 #==============================================================================
+# Returns $true when folders were read and shown, or when only a plan was asked for.
 function Invoke-DatastoreInspector {
   param(
     [string] $Path = $Src,
     [switch] $Simulated,
     [string] $TargetVm = $SelectVm
   )
+
+  if ($Simulated) {
+    Note "would list the folders, files, sizes and VM settings found at $Path"
+    return $true
+  }
 
   Write-Host ''
   Write-Host "  $BD┌─ VMFS DATASTORE CONTENT & STORAGE INSPECTOR ──────────────────────────────┐$RS"
@@ -429,7 +599,7 @@ function Invoke-DatastoreInspector {
   Write-Host ''
 
   $info = $null
-  if (-not $Simulated -and (Get-MountState $Path) -eq 'LIVE') {
+  if ((Get-MountState $Path) -eq 'LIVE') {
     $py = @"
 python3 - << 'PYEOF'
 import os, sys, json, re
@@ -541,71 +711,8 @@ PYEOF
   }
 
   if (-not $info -or -not $info.folders -or $info.folders.Count -eq 0) {
-    if ($DryRun -or $Simulated) {
-      Write-Host ''
-      Write-Host "  $RD$BD*** SAMPLE LAYOUT - NOT YOUR DATASTORE ***$RS"
-      Write-Host "  $RD Nothing was read from $Path. The datastore is not mounted, so the tree$RS"
-      Write-Host "  $RD below is placeholder data showing the shape of the report only. Do not$RS"
-      Write-Host "  $RD read any name, size or verdict in it as a fact about your disk.$RS"
-      Write-Host ''
-      $info = [pscustomobject]@{
-        mount = $Path
-        mounted = $true
-        total_bytes = 536870912000
-        used_bytes  = 171798691840
-        free_bytes  = 365072220160
-        folders = @(
-          [pscustomobject]@{
-            name = 'Example-VM-001'
-            size_bytes = 107374182400
-            file_count = 3
-            vmx = [pscustomobject]@{
-              displayName = 'Example-VM-001'
-              guestOS     = 'other-64'
-              numvcpus    = '2'
-              memsize     = '4096'
-              'ethernet0.generatedAddress' = '00:00:00:00:00:01'
-              'scsi0:0.fileName' = 'Example-VM-001.vmdk'
-            }
-            files = @(
-              [pscustomobject]@{ name = 'Example-VM-001-flat.vmdk'; size_bytes = 107374182400; type = 'VMDK-DATA' },
-              [pscustomobject]@{ name = 'Example-VM-001.vmdk'; size_bytes = 512; type = 'VMDK' },
-              [pscustomobject]@{ name = 'Example-VM-001.vmx'; size_bytes = 2048; type = 'VMX' }
-            )
-          },
-          [pscustomobject]@{
-            name = 'Example-VM-002'
-            size_bytes = 53687091200
-            file_count = 3
-            vmx = [pscustomobject]@{
-              displayName = 'Example-VM-002'
-              guestOS     = 'other-64'
-              numvcpus    = '1'
-              memsize     = '2048'
-              'ethernet0.generatedAddress' = '00:00:00:00:00:02'
-              'scsi0:0.fileName' = 'Example-VM-002.vmdk'
-            }
-            files = @(
-              [pscustomobject]@{ name = 'Example-VM-002-flat.vmdk'; size_bytes = 53687091200; type = 'VMDK-DATA' },
-              [pscustomobject]@{ name = 'Example-VM-002.vmdk'; size_bytes = 512; type = 'VMDK' },
-              [pscustomobject]@{ name = 'Example-VM-002.vmx'; size_bytes = 2048; type = 'VMX' }
-            )
-          },
-          [pscustomobject]@{
-            name = 'Example-ISO-Folder'
-            size_bytes = 10737418240
-            file_count = 1
-            vmx = $null
-            files = @(
-              [pscustomobject]@{ name = 'example.iso'; size_bytes = 10737418240; type = 'ISO' }
-            )
-          }
-        )
-      }
-    } else {
-      Note "Datastore at $Path is currently empty or not responding to scanner."
-      return
-    }
+    Bad "No folders could be read at $Path."
+    return $false
   }
 
   if ($info.total_bytes -gt 0) {
@@ -635,7 +742,7 @@ PYEOF
   Write-Host ''
 
   # Automatically print full tree of files
-  Write-Host "  $BDDatastore Hierarchy (Files & Sizes):$RS"
+  Write-Host "  ${BD}Datastore Hierarchy (Files & Sizes):$RS"
   foreach ($f in $info.folders) {
     Write-Host "  $BD📁 $($f.name)/$RS $DIM($(Human $f.size_bytes), $($f.file_count) files)$RS"
     $files = @($f.files)
@@ -672,7 +779,7 @@ PYEOF
 
     if ($choice -eq 'all') {
       Write-Host ''
-      Write-Host "  $BDComplete Datastore Hierarchy:$RS"
+      Write-Host "  ${BD}Complete Datastore Hierarchy:$RS"
       foreach ($f in $info.folders) {
         Write-Host "  $BD📁 $($f.name)/$RS $DIM($(Human $f.size_bytes), $($f.file_count) files)$RS"
         $files = @($f.files)
@@ -751,11 +858,25 @@ PYEOF
 
     if ($Yes -or [Console]::IsInputRedirected) { $loop = $false }
   }
+  return $true
 }
 
 #------------------------------------------------------------------------------
-# VMFS6 Filesystem Health & Integrity Diagnostic Test
+# Sample read test. It reads the start of each file, so it can show that a mount
+# answers, never that a whole disk image is readable.
 #------------------------------------------------------------------------------
+function Get-SampleVerdict ($Info, [bool] $SystemFilesOk) {
+  if (-not $Info.mounted -or -not $Info.healthy -or -not $SystemFilesOk) { return 'FAILED' }
+  if ($Info.descriptors_ok -gt 0 -or $Info.io_test_ok -gt 0) { return 'PASSED' }
+  return 'EMPTY'
+}
+
+# -DryRun only shows the plan, so it is not a failed test.
+function Get-TestExitCode ([bool] $Passed, [bool] $PlanOnly) {
+  if ($Passed -or $PlanOnly) { return 0 }
+  return 1
+}
+
 function Test-VmfsFileSystem {
   param(
     [string] $Path = '/mnt/vmfs',
@@ -765,24 +886,24 @@ function Test-VmfsFileSystem {
 
   Write-Host ''
   Write-Host "  $BD╔══════════════════════════════════════════════════════════════════════════╗$RS"
-  Write-Host "  $BD║  $CY VMFS6 FILESYSTEM HEALTH & INTEGRITY CHECK $RS$BD                                ║$RS"
+  Write-Host "  $BD║  $CY VMFS6 DATASTORE SAMPLE READ TEST $RS$BD                                      ║$RS"
   Write-Host "  $BD╚══════════════════════════════════════════════════════════════════════════╝$RS"
   Write-Host ''
 
   if ($Simulated) {
-    Write-Host "  $RD$BD*** NOT A REAL RESULT - THE DATASTORE IS NOT MOUNTED ***$RS"
+    Write-Host "  $RD$BD*** NOT A REAL RESULT - NOTHING WAS READ ***$RS"
     Write-Host ''
-    Note "Nothing was read from $Path. The lines below are an example of what a"
-    Note 'healthy report looks like, so you can see the shape of the output.'
+    Note "Nothing was read from $Path. The lines below list what the test"
+    Note 'does on a mounted datastore.'
     Write-Host ''
     Inf "  ${DIM}[example] VMFS6 Magic & Signatures : would confirm the volume UUID$RS"
     Inf "  ${DIM}[example] FUSE Mountpoint          : would confirm vmfs6-fuse is serving $Path$RS"
-    Inf "  ${DIM}[example] Volume Allocation Headers: would verify .vh.sf / .sbc.sf / .fdc.sf$RS"
-    Inf "  ${DIM}[example] Directory Inodes         : would traverse every VM folder$RS"
-    Inf "  ${DIM}[example] VM Descriptors           : would read each .vmx and .vmdk$RS"
-    Inf "  ${DIM}[example] Block Storage I/O        : would sample each -flat.vmdk extent$RS"
+    Inf "  ${DIM}[example] Volume Allocation Headers: would read 4 KB of .vh.sf / .sbc.sf / .fdc.sf$RS"
+    Inf "  ${DIM}[example] Directory Inodes         : would list every VM folder$RS"
+    Inf "  ${DIM}[example] VM Descriptors           : would read 4 KB of each .vmx and .vmdk$RS"
+    Inf "  ${DIM}[example] Block Storage I/O        : would read the first 1 MB of each -flat.vmdk$RS"
     Write-Host ''
-    Bad "${RD}${BD}Filesystem Status: UNKNOWN - attach and mount the datastore, then test again.$RS"
+    Bad "${RD}${BD}Result: UNKNOWN - attach and mount the datastore, then test again.$RS"
     Write-Host ''
     return $false
   }
@@ -822,11 +943,21 @@ function Test-VmfsFileSystem {
 
   $py = @"
 python3 - << 'PYEOF'
-import os, sys, json
+import os, stat, sys, json
 
 mount_dir = '$Path'
+
+def sample(path, size, limit):
+    with open(path, 'rb') as fp:
+        got = len(fp.read(limit))
+    if got < min(size, limit):
+        raise IOError(f'only {got} bytes could be read')
+    return got
+
 res = {
     'mounted': os.path.ismount(mount_dir),
+    'bytes_read': 0,
+    'bytes_total': 0,
     'system_files': {},
     'directories_count': 0,
     'files_count': 0,
@@ -881,10 +1012,17 @@ for d in entries:
             res['files_count'] += len(cfiles)
             for f in cfiles:
                 fpath = os.path.join(dpath, f)
+                try:
+                    st = os.lstat(fpath)
+                except Exception as e:
+                    res['errors'].append(f'Failed to look up {f}: {e}')
+                    res['healthy'] = False
+                    continue
+                if not stat.S_ISREG(st.st_mode): continue
+                res['bytes_total'] += st.st_size
                 if f.endswith('.vmx') or (f.endswith('.vmdk') and not f.endswith('-flat.vmdk')):
                     try:
-                        with open(fpath, 'rb') as fp:
-                            _ = fp.read(4096)
+                        res['bytes_read'] += sample(fpath, st.st_size, 4096)
                         res['descriptors_ok'] += 1
                     except Exception as e:
                         res['descriptors_err'] += 1
@@ -892,8 +1030,7 @@ for d in entries:
                         res['healthy'] = False
                 elif f.endswith('-flat.vmdk'):
                     try:
-                        with open(fpath, 'rb') as fp:
-                            _ = fp.read(1024 * 1024)
+                        res['bytes_read'] += sample(fpath, st.st_size, 1024 * 1024)
                         res['io_test_ok'] += 1
                     except Exception as e:
                         res['io_test_err'] += 1
@@ -943,7 +1080,7 @@ PYEOF
   }
   $allSysOk = ($sysBad.Count -eq 0 -and $sysDetails.Count -gt 0)
   if ($allSysOk) {
-    Ok "Volume System Allocation Files: $($sysDetails.Count) structures verified readable."
+    Ok "Volume System Allocation Files: $($sysDetails.Count) files answered a 4 KB read."
     Inf "     $DIM$($sysDetails -join ', ')$RS"
     if ($sysMissing.Count) { Inf "     ${DIM}Not present on this volume: $($sysMissing -join ', ')$RS" }
   } elseif ($sysBad.Count) {
@@ -954,7 +1091,7 @@ PYEOF
 
   # 3. Directories & inodes
   if ($tInfo.directories_count -gt 0 -and $tInfo.errors.Count -eq 0) {
-    Ok "Directory Hierarchy: $($tInfo.directories_count) VM folders, $($tInfo.files_count) files traversed with 0 inode errors."
+    Ok "Directory Hierarchy: $($tInfo.directories_count) VM folders, $($tInfo.files_count) files listed without errors."
   } elseif ($tInfo.directories_count -gt 0) {
     Note "Directory Hierarchy: $($tInfo.directories_count) VM folders, $($tInfo.files_count) files found, but errors occurred."
   } else {
@@ -963,35 +1100,37 @@ PYEOF
 
   # 4. Descriptors
   if ($tInfo.descriptors_err -eq 0 -and $tInfo.descriptors_ok -gt 0) {
-    Ok "Metadata & VM Descriptors: $($tInfo.descriptors_ok) configuration & descriptor files (.vmx/.vmdk) read cleanly."
+    Ok "Metadata & VM Descriptors: $($tInfo.descriptors_ok) files (.vmx/.vmdk) answered a 4 KB read."
   } elseif ($tInfo.descriptors_err -gt 0) {
     Bad "Metadata & VM Descriptors: $($tInfo.descriptors_err) descriptor read errors encountered."
   }
 
   # 5. Data Extent I/O
   if ($tInfo.io_test_err -eq 0 -and $tInfo.io_test_ok -gt 0) {
-    Ok "Storage Extent Read I/O: $($tInfo.io_test_ok) disk images (-flat.vmdk) sampled with 0 I/O errors or timeouts."
+    Ok "Storage Extent Read I/O: $($tInfo.io_test_ok) disk images (-flat.vmdk) answered a read of their first 1 MB."
   } elseif ($tInfo.io_test_err -gt 0) {
     Bad "Storage Extent Read I/O: $($tInfo.io_test_err) disk image I/O read errors encountered."
   }
 
-  # "Healthy" has to mean something was actually read. With no folders, no
-  # descriptors and no extents, every check above passed vacuously.
-  $sawContent = (($tInfo.directories_count -gt 0) -or ($tInfo.descriptors_ok -gt 0) -or ($tInfo.io_test_ok -gt 0))
+  # With no descriptor and no extent read, every check above passed vacuously.
+  $verdict = Get-SampleVerdict $tInfo $allSysOk
+  $amount  = "$(Human $tInfo.bytes_read) of $(Human $tInfo.bytes_total)"
 
   Write-Host ''
-  if ($tInfo.healthy -and $allSysOk -and $sawContent) {
-    Ok "${GR}${BD}Filesystem Health Verdict: HEALTHY & FULLY RECOVERABLE (100% Integrity)$RS"
+  if ($verdict -eq 'PASSED') {
+    Ok "${GR}${BD}Mount readable: sample reads passed$RS ($amount read)"
+    Inf "  ${DIM}The rest was not read, so this does not show that the VMs can be recovered.$RS"
+    Inf "  ${DIM}Only a finished ddrescue map covers a whole disk image. Keep the source drive.$RS"
     Write-Host ''
     return $true
-  } elseif ($tInfo.healthy -and $allSysOk) {
-    Bad "${YL}${BD}Filesystem Health Verdict: NO CONTENT READ$RS"
-    Inf "  ${DIM}The mount answered, but no VM folder, descriptor or disk extent could be$RS"
-    Inf "  ${DIM}read from it. Confirm this is the datastore partition and not ESXi OSDATA.$RS"
+  } elseif ($verdict -eq 'EMPTY') {
+    Bad "${YL}${BD}Sample read test: NO CONTENT READ$RS"
+    Inf "  ${DIM}The mount answered, but no VM descriptor or disk image could be read from$RS"
+    Inf "  ${DIM}it. Confirm this is the datastore partition and not ESXi OSDATA.$RS"
     Write-Host ''
     return $false
   } else {
-    Bad "${RD}${BD}Filesystem Health Verdict: ISSUES DETECTED$RS"
+    Bad "${RD}${BD}Sample read test: FAILED$RS ($amount read)"
     foreach ($err in $tInfo.errors) {
       Inf "  $RD* $err$RS"
     }
@@ -1031,13 +1170,14 @@ function Show-InteractiveMenu {
   $mState = Get-MountState $Src
   $mountBadge = switch ($mState) {
     'LIVE'  { "$GR● Live Mount$RS $BD$Src$RS $DIM(vmfs6-fuse)$RS" }
+    'BUSY'  { "$YL● Busy$RS $BD$Src$RS $DIM(slow to answer, a copy may be running)$RS" }
     'STALE' { "$RD● Stale Mount$RS $DIM(mount left behind)$RS" }
     default { "$DIM○ Not Mounted$RS" }
   }
 
   Write-Host ''
   Write-Host "  $BR_CY╔══════════════════════════════════════════════════════════════════════════════════════╗$RS"
-  Write-Host "  $BR_CY║$RS  $BR_WH$BD⚡ VMFS6 RECOVERY & DATASTORE MANAGEMENT SUITE$RS$BR_CY                                    ║$RS"
+  Write-Host "  $BR_CY║$RS  $BR_WH${BD}VMFS6 attach helper$RS$BR_CY                                                                 ║$RS"
   Write-Host "  $BR_CY║$RS  $DIM VMware VMFS6 · USB Enclosure Passthrough · Datastore Mounting & Diagnostics$RS$BR_CY      ║$RS"
   Write-Host "  $BR_CY╚══════════════════════════════════════════════════════════════════════════════════════╝$RS"
   Write-Host ''
@@ -1055,8 +1195,8 @@ function Show-InteractiveMenu {
   Write-Host "  $BD│$RS  $CY$BD[2]$RS  $GR$BD🔍 Attach, Mount & Inspect$RS                                                     $BD│$RS"
   Write-Host "  $BD│$RS      $DIM Full attach + mount + launch interactive visual Datastore Tree & VM cards$RS  $BD│$RS"
   Write-Host "  $BD│$RS                                                                                 $BD│$RS"
-  Write-Host "  $BD│$RS  $CY$BD[3]$RS  $BR_YL$BD🩺 Test Filesystem Health & Integrity$RS                                          $BD│$RS"
-  Write-Host "  $BD│$RS      $DIM Verify volume headers, .sf allocation, directory inodes & extent I/O$RS        $BD│$RS"
+  Write-Host "  $BD│$RS  $CY$BD[3]$RS  $BR_YL$BD🩺 Test Sample Reads$RS                                                           $BD│$RS"
+  Write-Host "  $BD│$RS      $DIM List VM folders and read the start of each file. Not a full disk check.$RS     $BD│$RS"
   Write-Host "  $BD│$RS                                                                                 $BD│$RS"
   Write-Host "  $BD│$RS  $CY$BD[4]$RS  $BR_MG$BD🔄 Cycle / Reattach & Test$RS                                                     $BD│$RS"
   Write-Host "  $BD│$RS      $DIM Cleanly detach drive, settle USB bus, re-attach to WSL, and test filesystem$RS $BD│$RS"
@@ -1065,7 +1205,7 @@ function Show-InteractiveMenu {
   Write-Host "  $BD│$RS      $DIM Select VM folders, inspect vCPU/RAM badges, disk sizes & copy commands$RS      $BD│$RS"
   Write-Host "  $BD│$RS                                                                                 $BD│$RS"
   Write-Host "  $BD│$RS  $CY$BD[6]$RS  $BR_RD$BD⏹️  Detach Drive Cleanly$RS                                                        $BD│$RS"
-  Write-Host "  $BD│$RS      $DIM Unmount from WSL, detach usbipd, and bring disk back online in Windows$RS      $BD│$RS"
+  Write-Host "  $BD│$RS      $DIM Unmount from WSL and detach usbipd. The disk stays offline in Windows.$RS      $BD│$RS"
   Write-Host "  $BD│$RS                                                                                 $BD│$RS"
   Write-Host "  $BD│$RS  $CY$BD[7]$RS  $BR_WH$BD📋 Dry-Run Simulation$RS                                                          $BD│$RS"
   Write-Host "  $BD│$RS      $DIM Preview complete execution plan and commands without making changes$RS         $BD│$RS"
@@ -1074,7 +1214,7 @@ function Show-InteractiveMenu {
   Write-Host "  $BD└───────────────────────────────────────────────────────────────────────────────────┘$RS"
   Write-Host ''
 
-  $defaultChoice = if ($mState -eq 'LIVE') { '3' } else { '1' }
+  $defaultChoice = if ($mState -in 'LIVE', 'BUSY') { '3' } else { '1' }
   $c = Ask "Choose an action [1-7, Q] (default: $defaultChoice)" $defaultChoice
   return "$c".Trim()
 }
@@ -1097,7 +1237,7 @@ function Return-OrExit ([int]$Code = 0) {
     $ans = Ask "Press [Enter] to return to Main Menu, or 'q' to exit" ''
     if ($ans -match '^[qQ]') {
       Write-Host ''
-      Inf "$DIMExited.$RS"
+      Inf "${DIM}Exited.$RS"
       Write-Host ''
       exit $Code
     }
@@ -1132,7 +1272,7 @@ function Return-OrExit ([int]$Code = 0) {
       }
       '3' {
         $Test = $true
-        if ($script:isAdmin -and (Get-MountState $Src) -ne 'LIVE') {
+        if ($script:isAdmin -and (Get-MountState $Src) -notin 'LIVE', 'BUSY') {
           $Mount = $true
         }
       }
@@ -1143,7 +1283,7 @@ function Return-OrExit ([int]$Code = 0) {
       }
       '5' {
         $Inspect = $true
-        if ($script:isAdmin -and (Get-MountState $Src) -ne 'LIVE') {
+        if ($script:isAdmin -and (Get-MountState $Src) -notin 'LIVE', 'BUSY') {
           $Mount = $true
         }
       }
@@ -1158,7 +1298,7 @@ function Return-OrExit ([int]$Code = 0) {
       }
       { $_ -in 'Q', 'QUIT', 'EXIT', '0' } {
         Write-Host ''
-        Inf "$DIMExited without making changes.$RS"
+        Inf "${DIM}Exited.$RS"
         Write-Host ''
         exit 0
       }
@@ -1222,16 +1362,27 @@ if ("$probe" -notmatch 'wsl-ok') {
 if ($Distro) { Ok "WSL reachable ($Distro)." } else { Ok 'WSL reachable.' }
 if ($DryRun) { Note '-DryRun: nothing will be changed.' }
 
+$testOk = $true
+$inspectOk = $true
 if (($Inspect -or $Test) -and -not $Mount -and -not $Detach -and -not $Cycle) {
   $curState = Get-MountState $Src
+  if ($curState -eq 'BUSY' -and -not $DryRun) {
+    Bad "$Src is mounted but did not answer in time, so nothing was read."
+    Inf "  ${DIM}A copy may be running, or the drive is slow. Try again later.$RS"
+    Return-OrExit 1
+    continue menuLoop
+  }
   $isSim = ($DryRun -or ($curState -ne 'LIVE'))
   if ($Test) {
-    $null = Test-VmfsFileSystem -Path $Src -Simulated:$isSim
+    $testOk = Test-VmfsFileSystem -Path $Src -Simulated:$isSim
   }
-  if ($Inspect -or -not $Test) {
-    Invoke-DatastoreInspector -Path $Src -Simulated:$isSim
+  if ($Inspect -and $isSim -and -not $DryRun) {
+    Bad "$Src is not mounted or cannot be read, so there is nothing to inspect."
+    $inspectOk = $false
+  } elseif ($Inspect) {
+    $inspectOk = Invoke-DatastoreInspector -Path $Src -Simulated:$DryRun
   }
-  Return-OrExit 0
+  Return-OrExit (Get-TestExitCode ($testOk -and $inspectOk) $DryRun)
   continue menuLoop
 }
 
@@ -1242,21 +1393,9 @@ if ($Detach -or $Cycle) {
   $wantRetest = ($Test -or $Cycle)
 
   Step '1.' 'Unmount the datastore inside WSL'
-  $m = Wsl "mountpoint -q '$Src' && echo MOUNTED || echo NO"
-  if ("$m" -match 'MOUNTED') {
-    if (-not $DryRun) {
-      Wsl "fusermount -u '$Src' 2>/dev/null || umount '$Src' 2>/dev/null" | Out-Null
-    }
-    $still = Wsl "mountpoint -q '$Src' && echo MOUNTED || echo NO"
-    if ("$still" -match 'MOUNTED') {
-      Note "$Src is still mounted, so something is holding it open."
-      Inf "  Find it:  $DIM wsl -u root -- lsof +f -- $Src$RS"
-      Inf "  ${DIM}A running copy, or a shell sitting inside the mount, is the usual cause.$RS"
-    } else {
-      Ok "Unmounted $Src."
-    }
-  } else {
-    Inf "$DIM$Src was not mounted.$RS"
+  if (-not (Test-ReadyToDetach $Src $Force $DryRun)) {
+    Return-OrExit 1
+    continue menuLoop
   }
 
   Step '2.' 'Detach the enclosure from WSL'
@@ -1268,12 +1407,20 @@ if ($Detach -or $Cycle) {
     } elseif ($att.Count -eq 0) {
       Note 'Nothing is currently attached.'
     } else {
-      $BusId = Ask "Which BUSID to detach? [$($att.BusId -join ', ')]" $att[0].BusId
+      $BusId = Ask "Which BUSID to detach? [$($att.BusId -join ', ')], or Enter for none" ''
+      if (-not $BusId) {
+        Bad 'Several devices are attached and none was chosen, so nothing was detached. Name one with -BusId.'
+        Return-OrExit 1
+        continue menuLoop
+      }
     }
   }
   if ($BusId) {
     if (Invoke-Step "usbipd detach --busid $BusId" { & usbipd detach --busid $BusId }) {
       OkDid "Detached $BusId."
+    } else {
+      Return-OrExit 1
+      continue menuLoop
     }
   }
 
@@ -1287,8 +1434,8 @@ if ($Detach -or $Cycle) {
 
   if ($wantRetest) {
     Write-Host ''
-    Ok 'Drive detached cleanly.'
-    Note 'Leaving the disk offline in Windows so Windows will not lock it or prompt to format.'
+    Inf 'Re-attaching the drive next.'
+    Note 'The disk is not brought online in between.'
     Inf "  ${DIM}Waiting for USB controller to settle before re-attaching...$RS"
     if (-not $DryRun) { Start-Sleep -Seconds 2 }
     $Detach = $false
@@ -1296,38 +1443,31 @@ if ($Detach -or $Cycle) {
     $Test   = $true
     # Proceeds below into Step 1/2/3/4 to re-attach, mount, and test filesystem
   } else {
-    Step '3.' 'Bring the disk back online in Windows'
-    $off = @(Get-Disk -ErrorAction SilentlyContinue | Where-Object { $_.IsOffline -and $_.BusType -eq 'USB' })
-    if ($DiskNumber -ge 0) {
-      $off = @($off | Where-Object { $_.Number -eq $DiskNumber })
-    } elseif ($off.Count -gt 1) {
-      # Onlining is not a safe default here. Another offline USB disk may be a
-      # second staged datastore, or one the operator offlined deliberately, and
-      # Windows offers to format a VMFS disk the moment it comes online.
-      Note "$($off.Count) USB disks are offline: $(($off.Number) -join ', ')."
-      foreach ($d in $off) { Inf "    disk $($d.Number): $($d.FriendlyName) $DIM$(Human $d.Size)$RS" }
-      $which = Ask 'Online which one? Disk number, "all", or Enter to leave them all offline [none]' 'none'
-      if ($which -match '^\s*none\s*$' -or [string]::IsNullOrWhiteSpace($which)) {
-        $off = @()
-        Note 'Left every disk offline.'
-      } elseif ($which -notmatch '^\s*all\s*$') {
-        if ("$which" -notmatch '^\s*\d+\s*$') { Die "'$which' is not a disk number." }
-        $off = @($off | Where-Object { $_.Number -eq [int]("$which".Trim()) })
-      }
+    Step '3.' 'The disk in Windows'
+    $detachCode = 0
+    $off = @(Get-OfflineUsbDisk $DiskNumber $(if ($DryRun) { 1 } else { 10 }))
+    if ($off.Count -eq 0) {
+      Note 'Windows lists no matching offline USB disk. If the drive is connected, it may be online.'
+      Inf "  ${DIM}Check with Get-Disk, and do not format it or let Windows repair it.$RS"
+      if ($Online -and -not $DryRun) { $detachCode = 1 }
     }
-    if ($off.Count -eq 0) { Inf "${DIM}No offline USB disk to bring back.$RS" }
     foreach ($d in $off) {
-      Inf "Disk $($d.Number): $($d.FriendlyName) $DIM$(Human $d.Size)$RS"
-      if (Invoke-Step "online disk $($d.Number)" { Set-Disk -Number $d.Number -IsOffline $false }) {
-        OkDid "Disk $($d.Number) online."
-      }
+      $ro = if ($d.IsReadOnly) { 'read-only' } else { 'NOT read-only' }
+      Inf "Disk $($d.Number): $($d.FriendlyName) $DIM$(Human $d.Size)$RS  offline, $ro"
+    }
+    if ($off.Count -and $Online) {
+      if (-not (Invoke-DiskOnline $off $DiskNumber) -and -not $DryRun) { $detachCode = 1 }
+    } elseif ($off.Count) {
+      Inf "  ${DIM}Left offline, so Windows does not use it. To bring a disk online later:$RS"
+      Inf "     $DIM Set-Disk -Number N -IsOffline `$false$RS"
+      Inf "  ${DIM}To make it writable again, once you no longer need its contents:$RS"
+      Inf "     $DIM Set-Disk -Number N -IsReadOnly `$false$RS"
     }
     Write-Host ''; Hr
     if ($DryRun) { Note 'Plan complete. Nothing was changed, because -DryRun was set.' }
-    else { Ok 'Detach complete.' }
-    Note 'Leave the VMFS disk offline in Windows if you plan to reattach it. While it is online, Windows will offer to format it.'
+    else { Ok 'Detach finished.' }
     Write-Host ''
-    Return-OrExit 0
+    Return-OrExit $detachCode
     continue menuLoop
   }
 }
@@ -1342,6 +1482,7 @@ Step '1.' 'Take the VMFS disk offline in Windows'
 if ($AlreadyAttached) {
   Ok "$($preAtt[0].BusId) is already attached to WSL, so Windows no longer owns this disk."
   Inf "  ${DIM}Nothing to offline. Skipping to the WSL side.$RS"
+  Note 'The Windows read-only flag cannot be set while WSL has the disk.'
   if (-not $BusId) { $BusId = $preAtt[0].BusId }
   $DiskNumber = -1
   $DiskSize   = 0
@@ -1559,9 +1700,11 @@ if ($AlreadyAttached) {
           continue menuLoop
         }
       }
+      $null = Protect-WindowsDisk $DiskNumber
     } else {
       Ok "Windows Storage holds no active filesystem lock on this device (media unloaded/raw)."
       Inf "  ${DIM}No Windows volume to offline. Device is ready for WSL passthrough.$RS"
+      Note 'The Windows read-only flag was not set, because Windows lists no disk to set it on.'
     }
   }
 }
@@ -1783,6 +1926,9 @@ if ($DryRun) {
   }
 }
 
+if ($DryRun) { Note "would set /dev/$SdName and its partitions read-only in WSL" }
+else { $null = Protect-WslDisk $SdName }
+
 #==============================================================================
 # STEP 4. Mount VMFS6 & View Datastore Contents
 #==============================================================================
@@ -1828,23 +1974,26 @@ if ("$have" -match 'NO') {
 
 $state = Get-MountState $Src
 
+if ($state -eq 'BUSY' -and -not $DryRun) {
+  Bad "$Src is mounted but did not answer in time. It was left alone."
+  Inf "  ${DIM}A copy may be running, or the drive is slow. Try again when it is done.$RS"
+  Return-OrExit 1
+  continue menuLoop
+}
+
 if ($state -eq 'STALE') {
-  Note "$Src is mounted but nothing answers for it. An earlier attach left it behind."
+  Note "$Src is mounted but reading it returns an error. An earlier attach may have left it behind."
   if ($DryRun) {
-    Note "would clear the stale mount at $Src"
-    $state = 'FREE'
+    Note "would ask to unmount $Src, unless a copy is running"
+  } elseif (-not (Clear-OldMount $Src)) {
+    Bad "$Src was not cleared, so the datastore was not mounted."
+    Inf "  See what serves it: $DIM wsl -u root -- ps -ef | grep vmfs$RS"
+    Return-OrExit 1
+    continue menuLoop
   } else {
-    Clear-StaleMount $Src
-    $state = Get-MountState $Src
-    if ($state -eq 'STALE') {
-      Bad "Could not clear the stale mount at $Src."
-      Inf "  See what holds it: $DIM wsl -u root -- ps -ef | grep vmfs$RS"
-      Inf "  Force it off:      $DIM wsl -u root -- umount -l $Src$RS"
-      Return-OrExit 1
-      continue menuLoop
-    }
-    Ok "Cleared the stale mount at $Src."
+    Ok "Cleared the old mount at $Src."
   }
+  $state = 'FREE'
 }
 
 if ($state -eq 'LIVE') {
@@ -1853,14 +2002,12 @@ if ($state -eq 'LIVE') {
   if ($srv -match '(/dev/[A-Za-z0-9]+)') { $srvDev = $Matches[1] }
   if (-not $DryRun -and $srvDev -and $srvDev -ne "/dev/$PartName") {
     Note "$Src is already mounted, but from $srvDev, not /dev/$PartName."
-    $ansR = Ask "Remount from /dev/$PartName? [Y/n]" 'y'
-    if ($ansR -match '^[nN]') {
-      Note "Left the existing mount in place. It is not the disk you just attached."
-    } else {
-      Clear-StaleMount $Src
-      $state = Get-MountState $Src
-      if ($state -ne 'FREE') { Die "Could not unmount $Src to remount it from /dev/$PartName." }
+    if (-not (Clear-OldMount $Src -Live)) {
+      Bad "$Src still shows $srvDev, not the disk you just attached."
+      Return-OrExit 1
+      continue menuLoop
     }
+    $state = 'FREE'
   } elseif ($srvDev) {
     Ok "$Src is already mounted from $srvDev."
   } else {
@@ -1877,13 +2024,19 @@ if ($state -eq 'FREE') {
     $chk = Wait-For -Label "mount appears at $Src" -Seconds 15 -Test {
       return ((Get-MountState $Src) -eq 'LIVE')
     }
+    if (-not $chk -and (Get-MountState $Src) -eq 'BUSY') {
+      Bad "$Src is mounted but slow to answer. Try -Test in a few minutes."
+      Return-OrExit 1
+      continue menuLoop
+    }
     if (-not $chk) {
       Bad 'Mount failed.'
       foreach ($l in @($out)) { Inf "    $DIM$l$RS" }
       Inf ''
       Inf "  ${BD}Lun ID mismatch$RS warnings are normal. The disk moved to a different controller."
       Inf "  ${BD}Permission denied$RS means you are not root inside WSL."
-      Inf "  ${BD}Error stat()ing$RS means something still holds $Src. Clear it, then rerun:"
+      Inf "  ${BD}Error stat()ing$RS means something still holds $Src. If no copy is running,"
+      Inf "  clear it, then rerun:"
       Inf "     $DIM wsl -u root -- umount -l $Src$RS"
       Inf "  ${BD}Cannot open volume$RS usually means the wrong partition. Check the others:"
       Inf "     $DIM wsl -u root -- lsblk /dev/$SdName$RS"
@@ -1894,62 +2047,36 @@ if ($state -eq 'FREE') {
   }
 }
 
-$Blind = @()
-if (-not $DryRun) {
-  $Blind = @(Get-ShellSessions $Src | Where-Object { $_.State -eq 'BLIND' })
-  if ($Blind.Count -gt 0) {
-    Write-Host ''
-    Note "$($Blind.Count) WSL shell $(if ($Blind.Count -eq 1) { 'session is' } else { 'sessions are' }) open in a different mount namespace and cannot see this mount."
-    foreach ($b in $Blind) { Inf "    $DIM pid $($b.Pid)  $($b.Ns)  $($b.Cmd)$RS" }
-    $ansN = Ask 'Mount the datastore into those sessions too? [Y/n]' 'y'
-    if ($ansN -notmatch '^[nN]') {
-      foreach ($b in $Blind) {
-        $r = Add-MountToSession $b.Pid "/dev/$PartName" $Src
-        if ($r.Ok) { Ok "pid $($b.Pid) can now see $Src." }
-        else { Bad "Could not mount into the session at pid $($b.Pid)." }
-      }
-    }
-  }
-}
-
 if ($Test) {
-  $null = Test-VmfsFileSystem -Path $Src -Dev "/dev/$PartName" -Simulated:$DryRun
+  $testOk = Test-VmfsFileSystem -Path $Src -Dev "/dev/$PartName" -Simulated:$DryRun
 }
 
 if ($Inspect -or $DryRun) {
-  Invoke-DatastoreInspector -Path $Src -Simulated:$DryRun
+  $inspectOk = Invoke-DatastoreInspector -Path $Src -Simulated:$DryRun
 } else {
   $askInspect = Ask 'Select and view datastore contents, VM configs & sizes with visual effects? [Y/n]' 'y'
   if ($askInspect -notmatch '^[nN]') {
-    Invoke-DatastoreInspector -Path $Src
+    $null = Invoke-DatastoreInspector -Path $Src
   }
 }
 
 Write-Host ''; Hr
 if ($DryRun) { Note 'Plan complete. Nothing was attached or mounted, because -DryRun was set.' }
 else {
-  Ok 'Datastore is mounted and readable.'
-  if ($Dest -match '^/mnt/([A-Za-z])') {
-    $dLetter = "$($Matches[1].ToUpper()):"
-    $dCheck = "$(Wsl "df -B1 '$Dest' >/dev/null 2>&1 && echo OK || echo FAIL")"
-    if ($dCheck -notmatch 'OK') {
-      Wsl "umount -l '$Dest' 2>/dev/null; mkdir -p '$Dest' 2>/dev/null; mount -t drvfs '$dLetter' '$Dest' 2>/dev/null; exit 0" | Out-Null
-      $dCheck2 = "$(Wsl "df -B1 '$Dest' >/dev/null 2>&1 && echo OK || echo FAIL")"
-      if ($dCheck2 -match 'OK') {
-        Ok "Destination drive $Dest ($dLetter) verified and ready in WSL."
-      }
-    }
-  }
+  if ($testOk) { Ok "Datastore is mounted at $Src." }
+  else { Bad "Datastore is mounted at $Src, but the sample read test did not pass." }
+  $null = Test-Destination $Dest
 }
 Write-Host ''
 Inf "  ${BD}Next, inside WSL (or in your WSL terminal):$RS"
 Inf "     $DIM sudo ./vmfs-copy.sh --src $Src --dest $Dest$RS"
 Inf "  ${DIM}vmfs6-fuse owns this mount as root, so the copier only reads it under sudo.$RS"
+Inf "  ${DIM}If your WSL window does not show this mount, the copier offers to mount it there.$RS"
 Inf "  ${DIM}When the copy is done, unwind cleanly with:$RS"
 Inf "     $DIM .\vmfs-attach.ps1 -Detach$RS"
 Write-Host ''
 
-  Return-OrExit 0
+  Return-OrExit (Get-TestExitCode ($testOk -and $inspectOk) $DryRun)
   } catch [System.OperationCanceledException] {
     continue menuLoop
   } catch {

@@ -1,6 +1,9 @@
-# ddrescue mapfiles and per-file logs — machine/run specific, can be huge
+# ddrescue maps, their records and logs
 *.map
+*.map.id
+*.folder.id
 *.ddrescue.log
+.vmfs-recovery/
 vmfs-recovery/
 
 # recovered VM payloads must never be committed
@@ -10,14 +13,10 @@ vmfs-recovery/
 *.vmsd
 *.vswp
 *.vmem
-
-# superseded draft of the playbook (content now lives in README.md)
-README (3).md
+*.vmss
+*.vmsn
 
 # OS cruft
 Thumbs.db
 desktop.ini
 .DS_Store
-
-# saved session transcripts
-*-this-session-is-being-continued-*.txt
