@@ -26,6 +26,10 @@ said()  { grep -qE "$1" <<<"$out"; }
 make_vm good; map +; run good
 check "a good copy passes, whatever its folder is called" '(( rc == 0 )) && said "every byte was read"'
 check "it does not claim more than it checked" '! said "100%|byte for byte" && said "do not compare"'
+make_vm clean; sed -i /derivedName/d "$d/sql.vmx"; map +; run clean
+check "a fresh copy without backups gives no warning" '(( rc == 0 )) && said "NO PROBLEMS FOUND"'
+out=$(timeout 60 bash "$script" --menu --dest "$tmp/clean" --src "$tmp/none" </dev/null 2>&1); rc=$?
+check "a menu without input ends" '(( rc == 1 ))'
 make_vm short; truncate -s 4096 "$d/sql_1-flat.vmdk"; run short
 check "a truncated second disk fails" '(( rc == 1 )) && said "sql_1-flat.vmdk is TRUNCATED"'
 make_vm gone; rm "$d"/sql_1*; run gone

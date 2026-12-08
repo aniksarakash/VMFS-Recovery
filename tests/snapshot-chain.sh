@@ -36,4 +36,15 @@ has "a parent that does not match fails" '\[FAIL\].*expects parent CID aaaa0002.
 make_vm delta; rm "$tmp/delta/dest/vm/vm-000002-sesparse.vmdk"; run delta
 has "a missing snapshot data file fails" '\[FAIL\].*vm-000002.vmdk needs vm-000002-sesparse.vmdk'
 
+make_vm empty; : > "$tmp/empty/dest/vm/vm-000002-sesparse.vmdk"; run empty
+has   "an empty snapshot data file fails" '\[FAIL\].*vm-000002-sesparse.vmdk is empty'
+hasnt "and the chain is not called linked" 'chain is linked'
+
+make_vm cut; mkdir "$tmp/cut/src/vm"; echo "more data" > "$tmp/cut/src/vm/vm-000002-sesparse.vmdk"; run cut
+has "a snapshot data file that differs in size from the source fails" '\[FAIL\].*has 5 bytes, the source has 10'
+
+make_vm zeros; echo 'scsi0:0.fileName = "vm-000002.vmdk"' > "$tmp/zeros/dest/vm/vm.vmx"
+head -c 400 /dev/zero > "$tmp/zeros/dest/vm/vm-000002.vmdk"; run zeros
+has "a damaged descriptor that the .vmx names fails" '\[FAIL\].*uses vm-000002.vmdk, which is not a valid disk descriptor'
+
 (( fails == 0 )) && echo "All passed." || { echo "$fails failed."; exit 1; }

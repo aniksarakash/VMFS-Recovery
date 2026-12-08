@@ -1,25 +1,24 @@
 #!/usr/bin/env bash
 #===============================================================================
-# verify-staged.sh - pre-flight check on VM folders staged for an ESXi restore
+# verify-staged.sh - checks the VM folders that vmfs-copy.sh made
 #
-# Read-only. Reads the copies on the destination drive, the ddrescue mapfiles
-# beside them, and the still-mounted source, and reports whether what you are
-# about to import is actually importable.
+# Read-only. Checks sizes, ddrescue maps, descriptors, snapshot links and VM
+# settings. It does not compare contents or start a VM.
 #
 # Run inside WSL2, after vmfs-copy.sh. Safe to run while a copy is in progress -
 # an unfinished image is then a warning, but the exit code is still 1.
 #
-# Every VM folder holding a -flat.vmdk is checked. The expected image size comes
-# from that VM's own descriptor extent line, so folders of different sizes are
-# all checked correctly; --ram and --vcpu are only enforced when you pass them.
+# Every folder with .vmdk or .vmx files is checked. The expected size of an image
+# comes from its own descriptor. --ram and --vcpu only apply when you pass them.
 #
-#   ./verify-staged.sh                       # interactive dashboard & menu
+#   ./verify-staged.sh                       # menu
 #   ./verify-staged.sh --dest /mnt/d         # destination drive
-#   ./verify-staged.sh --src  /mnt/vmfs      # source mount, for backup diffs
+#   ./verify-staged.sh --vm NAME             # only this VM folder
+#   ./verify-staged.sh --src  /mnt/vmfs      # source mount, to compare sizes and .vmx backups
 #   ./verify-staged.sh --ram  8192           # require this memSize per VM
 #   ./verify-staged.sh --vcpu 4              # require this numvcpus per VM
 #   ./verify-staged.sh --host-ram 32768      # host RAM for the budget check
-#   ./verify-staged.sh --menu                # force interactive menu
+#   ./verify-staged.sh --menu                # open the menu
 #   ./verify-staged.sh --mapdir DIR          # if the copier used --mapdir
 #
 # Exit code: 0 no failures, 1 failures, 3 images whole except unreadable areas
@@ -51,7 +50,7 @@ while (($#)); do
     --host-ram) HOST_RAM=${2:?}; shift 2 ;;
     --vm)       SPECIFIC_VM=${2:?}; shift 2 ;;
     --menu|-m)  FORCE_MENU=1; shift ;;
-    -h|--help)  sed -n '3,26p' "$0" | sed 's/^#\{1,\} \{0,1\}//'; exit 0 ;;
+    -h|--help)  sed -n '3,24p' "$0" | sed 's/^#\{1,\} \{0,1\}//'; exit 0 ;;
     *) echo "Unknown option: $1 (try --help)" >&2; exit 2 ;;
   esac
 done
@@ -104,7 +103,7 @@ return_or_exit() {
     printf '\n'
     hr
     local ans=""
-    read -r -p "  Press [Enter] to return to Main Menu, or 'q' to exit: " ans
+    read -r -p "  Press [Enter] to return to Main Menu, or 'q' to exit: " ans || exit "$code"
     if [[ $ans =~ ^[qQ] ]]; then
       printf '\n  %sExited.%s\n\n' "$DIM" "$R"
       exit "$code"
@@ -191,7 +190,7 @@ get_staged_vms() {
 show_header() {
   printf '\n'
   printf '  %s╔══════════════════════════════════════════════════════════════════════════╗%s\n' "$CY" "$R"
-  printf '  %s║%s       %sVMFS STAGED VM RESTORE VERIFIER & PRE-FLIGHT AUDITOR%s             %s║%s\n' "$CY" "$R" "$B$WH" "$R" "$CY" "$R"
+  printf '  %s║%s      %sCheck of copied VMs%s                                                 %s║%s\n' "$CY" "$R" "$B$WH" "$R" "$CY" "$R"
   printf '  %s║%s      %sSizes  •  ddrescue Maps  •  Descriptors  •  VM Settings       %s     %s║%s\n' "$CY" "$R" "$DIM" "$R" "$CY" "$R"
   printf '  %s╚══════════════════════════════════════════════════════════════════════════╝%s\n' "$CY" "$R"
 }
@@ -247,7 +246,7 @@ show_main_menu() {
   printf '  %s│%s  %s[1]%s  🔍 Run Complete 9-Point Verification Suite %s(All Staged VMs)%s         %s│%s\n' "$BD" "$R" "$CY$B" "$R" "$DIM" "$R" "$BD" "$R"
   printf '  %s│%s  %s[2]%s  🎯 Verify Specific Staged VM Folder %s(interactive picker)%s            %s│%s\n' "$BD" "$R" "$CY$B" "$R" "$DIM" "$R" "$BD" "$R"
   printf '  %s│%s  %s[3]%s  💾 Audit ESXi Host Resource Budget & Sizing Constraints%s           %s│%s\n' "$BD" "$R" "$CY$B" "$R" "$R" "$BD" "$R"
-  printf '  %s│%s  %s[4]%s  📜 Inspect ddrescue Mapfiles & Sector Integrity Logs%s                %s│%s\n' "$BD" "$R" "$CY$B" "$R" "$R" "$BD" "$R"
+  printf '  %s│%s  %s[4]%s  📜 Check Image Sizes & ddrescue Maps%s                                   %s│%s\n' "$BD" "$R" "$CY$B" "$R" "$R" "$BD" "$R"
   printf '  %s│%s  %s[5]%s  🗂️ View VM Descriptors & Image Sizes%s                                %s│%s\n' "$BD" "$R" "$CY$B" "$R" "$R" "$BD" "$R"
   printf '  %s│%s  %s[6]%s  🧹 Scan for Lock Files & Saved Memory %s(*.lck, *.vmem, *.vmss)%s       %s│%s\n' "$BD" "$R" "$CY$B" "$R" "$DIM" "$R" "$BD" "$R"
   printf '  %s│%s  %s[7]%s  ⚙️  Configure Verification Constraints %s(Host RAM, Limits)%s           %s│%s\n' "$BD" "$R" "$CY$B" "$R" "$DIM" "$R" "$BD" "$R"
@@ -338,7 +337,7 @@ desc_value() {  # $1 = descriptor, $2 = key
 # Writes made after a snapshot live only in the snapshot files, so the whole
 # chain has to be there, and each link has to match the parent it was made from.
 check_snapshot_chain() {  # $1 = folder basename
-  local n=$1 dir="$DEST/$1" d name hint parent want have ext links=0 broken=0 missing=bad
+  local n=$1 dir="$DEST/$1" d name hint parent want have ext size live links=0 broken=0 missing=bad
   copy_in_flight "$n" && missing=not_yet
   for d in "$dir"/*.vmdk; do
     is_descriptor "$d" || continue
@@ -356,8 +355,13 @@ check_snapshot_chain() {  # $1 = folder basename
       fi
     fi
     while IFS= read -r ext; do
-      [[ -z $ext || -f "$dir/${ext##*/}" ]] && continue
-      $missing "$n: snapshot $name needs ${ext##*/}, which is not in $dir"; broken=1
+      ext=${ext##*/}
+      [[ -n $ext ]] || continue
+      if [[ ! -f "$dir/$ext" ]]; then $missing "$n: snapshot $name needs $ext, which is not in $dir"; broken=1; continue; fi
+      size=$(stat -c %s "$dir/$ext" 2>/dev/null || echo 0)
+      live=$(probe stat -c %s "$SRC/$n/$ext" 2>/dev/null)
+      if (( size == 0 )); then $missing "$n: $ext is empty, so what was written after snapshot $name is not here"; broken=1
+      elif [[ -n $live && $live != "$size" ]]; then $missing "$n: $ext has $size bytes, the source has $live"; broken=1; fi
     done < <(sed -nE 's/^(RW|RDONLY)[[:space:]][^"]*"([^"]+)".*/\2/p' "$d")
   done
   (( links )) || return 0
@@ -386,6 +390,7 @@ check_3_descriptor_agreement() {
     f=$(vmx_for "$dir" "$n")
     [[ -f $f ]] && while IFS= read -r d; do
       [[ -f "$dir/${d##*/}" ]] || $missing "$n: the .vmx uses $d, which is not in $dir"
+      [[ ! -f "$dir/${d##*/}" ]] || is_descriptor "$dir/${d##*/}"         || $missing "$n: the .vmx uses $d, which is not a valid disk descriptor"
     done < <(tr -d '\r' < "$f" | sed -nE 's/^[a-z]+[0-9]+:[0-9]+\.fileName[[:space:]]*=[[:space:]]*"(.*\.vmdk)".*/\1/Ip')
     check_snapshot_chain "$n"
   done
@@ -409,7 +414,7 @@ check_4_vmx_structure() {
 
 check_5_dead_host_keys() {
   local target_vms=("$@")
-  hdr "5. Dead-host keys gone, CD-ROM detached"
+  hdr "5. Settings from the old host, CD-ROM"
   for n in "${target_vms[@]}"; do
     local f; f=$(vmx_for "$DEST/$n" "$n")
     [[ -f $f ]] || continue
@@ -490,7 +495,7 @@ check_6_sizing_and_budget() {
 
 check_7_identity() {
   local target_vms=("$@")
-  hdr "7. Identity preserved"
+  hdr "7. Disk path and UUID"
   for n in "${target_vms[@]}"; do
     local f; f=$(vmx_for "$DEST/$n" "$n")
     [[ -f $f ]] || continue
@@ -515,7 +520,7 @@ check_7_identity() {
 
 check_8_backups() {
   local target_vms=("$@")
-  hdr "8. Backups kept, and honest"
+  hdr "8. Backups of edited files"
   for n in "${target_vms[@]}"; do
     local found=0
     shopt -s nullglob
@@ -539,7 +544,7 @@ check_8_backups() {
         *) ok "$n: preserved $(basename "$b")" ;;
       esac
     done
-    (( found )) || warn "$n: nothing preserved as *original / *.bak-* - edits are not reversible"
+    (( found )) || info "       $n: no backup of the .vmx here. Keep one before you edit it."
   done
 }
 
@@ -576,7 +581,7 @@ run_full_verification() {
   fi
 
   reset_counts
-  printf '\n%sAuditing %d staged VM folder(s) under %s%s\n' "$B" "${#target_vms[@]}" "$DEST" "$R"
+  printf '\n%sChecking %d copied VM folder(s) under %s%s\n' "$B" "${#target_vms[@]}" "$DEST" "$R"
   hr
 
   check_1_image_completeness "${target_vms[@]}"
@@ -726,7 +731,7 @@ while true; do
 
   choice=""
   printf '\n'
-  read -r -p "  Select an option [1-7, Q]: " choice
+  read -r -p "  Select an option [1-7, Q]: " choice || [[ -n $choice ]] || exit 1
   choice=${choice:-1}
 
   all_vms=()
