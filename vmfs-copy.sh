@@ -22,6 +22,7 @@
 #   ./vmfs-copy.sh --menu                   # force interactive menu mode
 #   ./vmfs-copy.sh --allow-local-dest       # destination may be a Linux folder
 #   ./vmfs-copy.sh --refresh-vmx            # replace .vmx files you have edited
+#   ./vmfs-copy.sh --vm NAME --restart      # move old disk images and maps aside, copy again
 #
 # Exit code: 0 copied, 1 something failed, 3 finished but some data was unreadable
 #===============================================================================
@@ -46,6 +47,8 @@ KEEP_LOGS=0                       # keep vmware-*.log files from source folder
 DRY_RUN=0
 ALLOW_LOCAL_DEST=0                # accept a destination on the Linux root filesystem
 REFRESH_VMX=0                     # replace staged .vmx files that were edited
+RESTART=0                         # set old images and their maps aside first
+declare -A RESTARTED              # only once per image, also when the menu is used again
 NO_SUDO=0                         # skip sudo (already root, or source is world-readable)
 FORCE_MENU=0
 BAR_W=38
@@ -54,7 +57,7 @@ SUDO="sudo"                       # ensure_sudo settles this once privileges are
 #------------------------------------------------------------------------------
 # Arg parsing
 #------------------------------------------------------------------------------
-usage() { sed -n '2,27p' "$0" | sed 's/^#\{1,\} \{0,1\}//'; exit 0; }
+usage() { sed -n '2,28p' "$0" | sed 's/^#\{1,\} \{0,1\}//'; exit 0; }
 
 ORIG_ARGS=("$@")
 
@@ -73,6 +76,7 @@ while (($#)); do
     --no-sudo)      NO_SUDO=1; shift ;;
     --allow-local-dest) ALLOW_LOCAL_DEST=1; shift ;;
     --refresh-vmx)  REFRESH_VMX=1; shift ;;
+    --restart)      RESTART=1; shift ;;
     --menu|-m)      FORCE_MENU=1; shift ;;
     -h|--help)      usage ;;
     *) echo "Unknown option: $1 (try --help)" >&2; exit 2 ;;
@@ -993,6 +997,36 @@ adopt_mapfile() {
   return 0
 }
 
+map_path() { printf '%s/%s--%s.map' "$MAPDIR" "${1// /_}" "${2// /_}"; }   # $1 VM  $2 disk file
+
+# Moves an image with its map and log into a new folder on the same drive, so
+# the move needs no space and nothing is deleted or overwritten.
+set_aside() {   # $1 image  $2 map
+  local dir f found=()
+  for f in "$1" "$2" "${2%.map}.ddrescue.log"; do $SUDO test -e "$f" && found+=("$f"); done
+  ((${#found[@]})) || return 0
+  f=${1%/*}
+  dir="$DEST/.vmfs-recovery/set-aside/$(date +%Y%m%d-%H%M%S)--${f##*/}--${1##*/}"
+  if ! { $SUDO mkdir -p -- "${dir%/*}" && $SUDO mkdir -- "$dir"; }; then
+    err "Could not create $dir. Nothing was moved."
+    return 1
+  fi
+  for f in "${found[@]}"; do
+    if ! $SUDO mv -n -- "$f" "$dir/" || $SUDO test -e "$f"; then
+      err "Could not move $f to $dir."
+      return 1
+    fi
+  done
+  ok "Old files of ${1##*/} were moved to $dir"
+}
+
+# Disk images ddrescue handles, largest first, separated by NUL.
+big_images() {   # $1 source folder
+  ((USE_DDRESCUE)) || return 0
+  $SUDO find "$1" -maxdepth 1 -type f -name '*.vmdk' -size +$((BIG_MB - 1))M -printf '%s\t%p\0' 2>/dev/null \
+    | sort -z -rn | sed -z 's/^[0-9]*\t//'
+}
+
 copy_big() {
   local sf=$1 df=$2 mf=$3 total=$4 label=$5
   local log="${mf%.map}.ddrescue.log"
@@ -1117,7 +1151,13 @@ unlock_dest() { exec {LOCK_FD}<&-; }
 # Execute copy for the given array of indices in SEL
 execute_copy() {
   local count=0
-  local DONE=() LOSSY=() FAILED=()
+  local DONE=() LOSSY=() FAILED=() BIG=()
+  local -A REFUSED=()
+
+  if ((RESTART && !USE_DDRESCUE)); then
+    err "--restart is for images copied with ddrescue, which is missing or switched off."
+    return 1
+  fi
 
   local SEL_BYTES=0
   printf '\n%s\n' "${B}Recovery Plan Summary:${R}"
@@ -1125,8 +1165,9 @@ execute_copy() {
   for i in "${SEL[@]}"; do
     idx=$((i-1))
     printf '    %s*%s  %s %s(%s)%s\n' "$CY" "$R" "${NAMES[idx]}" "$DIM" "$(human "${SIZES[idx]}")" "$R"
-    # Bytes already staged do not need space again.
-    local todo=$((SIZES[idx] - $(folder_disk_bytes "$DEST/${NAMES[idx]}")))
+    # Bytes already staged do not need space again, unless they are set aside.
+    local todo=${SIZES[idx]}
+    ((RESTART)) || todo=$((todo - $(folder_disk_bytes "$DEST/${NAMES[idx]}")))
     ((todo > 0)) && SEL_BYTES=$((SEL_BYTES + todo))
   done
   hr
@@ -1163,6 +1204,24 @@ execute_copy() {
   fi
 
   lock_dest || return 1
+  if ! dest_ready; then
+    unlock_dest
+    err "Destination '$DEST' is no longer on a mounted drive. Nothing was written."
+    return 1
+  fi
+
+  # Settle every image before the first long copy starts.
+  local f mapf
+  for i in "${SEL[@]}"; do
+    local name=${NAMES[i-1]}
+    mapfile -d '' -t BIG < <(big_images "$SRC/$name")
+    for f in "${BIG[@]}"; do
+      mapf=$(map_path "$name" "${f##*/}")
+      if ((RESTART)) && [[ -z ${RESTARTED[$mapf]:-} ]]; then
+        if set_aside "$DEST/$name/${f##*/}" "$mapf"; then RESTARTED[$mapf]=1; else REFUSED[$name]=1; fi
+      fi
+    done
+  done
 
   for i in "${SEL[@]}"; do
     idx=$((i-1)); local name=${NAMES[idx]}
@@ -1174,17 +1233,15 @@ execute_copy() {
       err "Destination '$DEST' is no longer on a mounted drive. Nothing was written for $name."
       FAILED+=("$name"); continue
     fi
+    if [[ -n ${REFUSED[$name]:-} ]]; then
+      err "$name was not copied, for the reason given above."
+      FAILED+=("$name"); continue
+    fi
     local sdir="$SRC/$name"; local ddir="$DEST/$name"
     $SUDO mkdir -p "$ddir" || { err "mkdir failed: $ddir"; FAILED+=("$name"); continue; }
 
-    local BIG=() KEEP=(); local folder_rc=0 folder_lossy=0
-    if ((USE_DDRESCUE)); then
-      while IFS= read -r -d '' f; do BIG+=("$f"); done < <(
-        $SUDO find "$sdir" -maxdepth 1 -type f -name '*.vmdk' \
-          -size +$((BIG_MB - 1))M -printf '%s\t%p\0' 2>/dev/null \
-        | sort -z -rn | sed -z 's/^[0-9]*\t//'
-      )
-    fi
+    local KEEP=(); local folder_rc=0 folder_lossy=0
+    mapfile -d '' -t BIG < <(big_images "$sdir")
 
     local EXCL=(--exclude='*.vswp' --exclude='*-ctk.vmdk')
     ((KEEP_LOGS)) || EXCL+=(--exclude='vmware*.log' --exclude='*.log')
@@ -1193,7 +1250,7 @@ execute_copy() {
       for f in "${BIG[@]}"; do
         local fname; fname=$(basename "$f")
         local total; total=$($SUDO stat -c %s "$f")
-        local mapf="$MAPDIR/${name// /_}--${fname// /_}.map"
+        mapf=$(map_path "$name" "$fname")
         copy_big "$f" "$ddir/$fname" "$mapf" "$total" "$fname"
         case $? in 0) ;; 2) folder_lossy=1 ;; *) folder_rc=1 ;; esac
         EXCL+=(--exclude="/$(rsync_literal "$fname")")
