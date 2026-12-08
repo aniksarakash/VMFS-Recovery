@@ -15,7 +15,8 @@ BeforeAll {
   function WslScript  { throw 'not mocked: WslScript' }
   function Ask        { throw 'not mocked: Ask' }
 
-  $wanted = 'Human', 'Inf', 'Ok', 'Note', 'Bad', 'Get-SampleVerdict', 'Get-TestExitCode', 'Test-VmfsFileSystem'
+  $wanted = 'Human', 'Inf', 'Ok', 'Note', 'Bad', 'Get-SampleVerdict', 'Get-TestExitCode', 'Test-VmfsFileSystem',
+    'Get-MountState', 'Get-RunningCopy', 'Show-RunningCopy', 'Dismount-Datastore', 'Test-ReadyToDetach', 'Clear-OldMount'
   foreach ($f in $ast.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false)) {
     if ($f.Name -in $wanted) { . ([scriptblock]::Create($f.Extent.Text)) }
   }
@@ -30,6 +31,7 @@ BeforeAll {
 
 Describe 'the script' {
   It 'parses' { $errs.Count | Should -Be 0 }
+  It 'does not enter the mount namespace of other processes' { $text.Contains('nsenter') | Should -BeFalse }
 }
 
 Describe 'the sample read test' {
@@ -74,5 +76,102 @@ Describe 'the sample read test' {
   It 'has its result used at both places that run it' {
     $text.Contains('$null = Test-VmfsFileSystem') | Should -BeFalse
     [regex]::Matches($text, 'Return-OrExit \(Get-TestExitCode \$testOk \$DryRun\)').Count | Should -Be 2
+  }
+}
+
+Describe 'the mount state' {
+  It 'reads "<out>" as <state>' -ForEach @(
+    @{ out = 'NOTAB';  state = 'FREE' }
+    @{ out = 'LS=0';   state = 'LIVE' }
+    @{ out = 'LS=2';   state = 'STALE' }
+    @{ out = 'LS=124'; state = 'BUSY' }   # timed out
+    @{ out = '';       state = 'BUSY' }   # no answer from WSL
+  ) {
+    Mock WslScript { $out }
+    Mock Wsl { $out }
+    Get-MountState /mnt/vmfs | Should -Be $state
+  }
+}
+
+Describe 'the check for running copies' {
+  It 'lists them' {
+    Mock WslScript { 'COPY ddrescue (pid 7)', 'SCANNED' }
+    Get-RunningCopy | Should -Be 'ddrescue (pid 7)'
+  }
+  It 'finds none' {
+    Mock WslScript { 'SCANNED' }
+    @(Get-RunningCopy).Count | Should -Be 0
+  }
+  It 'does not report "none" when it could not look' {
+    Mock WslScript { 'bash: error' }
+    @(Get-RunningCopy).Count | Should -Be 1
+  }
+}
+
+Describe 'detach' {
+  BeforeEach {
+    Mock Get-RunningCopy { }
+    Mock WslScript { 'GONE' }
+  }
+  It 'goes ahead after a clean unmount' {
+    Read-Run { Test-ReadyToDetach /mnt/vmfs $false $false }
+    $value | Should -Be @($true)
+  }
+  It 'stops during a copy, without trying to unmount' {
+    Mock Get-RunningCopy { 'ddrescue (pid 7)' }
+    Read-Run { Test-ReadyToDetach /mnt/vmfs $false $false }
+    $value | Should -Be @($false)
+    $said  | Should -Match 'not detached'
+    Should -Invoke WslScript -Times 0
+  }
+  It 'stops when the unmount gives "<out>"' -ForEach @(@{ out = 'HELD' }, @{ out = 'SERVED' }, @{ out = '' }) {
+    Mock WslScript { $out }
+    Read-Run { Test-ReadyToDetach /mnt/vmfs $false $false }
+    $value | Should -Be @($false)
+  }
+  It 'goes ahead with -Force and says what that does' {
+    Mock WslScript { 'HELD' }
+    Read-Run { Test-ReadyToDetach /mnt/vmfs $true $false }
+    $value | Should -Be @($true)
+    $said  | Should -Match 'detaching anyway'
+  }
+  It 'unmounts nothing in a dry run' {
+    Read-Run { Test-ReadyToDetach /mnt/vmfs $false $true }
+    $value | Should -Be @($true)
+    Should -Invoke WslScript -Times 0
+  }
+}
+
+Describe 'clearing an old mount' {
+  BeforeEach {
+    Mock WslScript { }
+    Mock Get-MountState { 'FREE' }
+    Mock Get-RunningCopy { }
+    Mock Ask { 'y' }
+  }
+  It 'never ends vmfs6-fuse during a copy, even with -Force and -Yes' {
+    $Force = $true; $Yes = $true
+    Mock Get-RunningCopy { 'rsync (pid 7)' }
+    Read-Run { Clear-OldMount /mnt/vmfs }
+    $value | Should -Be @($false)
+    Should -Invoke WslScript -Times 0
+  }
+  It 'leaves the mount when the answer is no' {
+    Mock Ask { 'n' }
+    Read-Run { Clear-OldMount /mnt/vmfs }
+    $value | Should -Be @($false)
+    Should -Invoke WslScript -Times 0
+  }
+  It 'looks again after the question, in case a copy started' {
+    $script:looks = 0
+    Mock Get-RunningCopy { $script:looks++; if ($script:looks -gt 1) { 'rsync (pid 7)' } }
+    Read-Run { Clear-OldMount /mnt/vmfs }
+    $value | Should -Be @($false)
+    Should -Invoke WslScript -Times 0
+  }
+  It 'clears it after a yes' {
+    Read-Run { Clear-OldMount /mnt/vmfs }
+    $value | Should -Be @($true)
+    Should -Invoke WslScript -Times 1 -Exactly
   }
 }

@@ -51,6 +51,7 @@ param(
   [Alias('Interactive', 'Dashboard')]
   [switch] $Menu,                       # display interactive graphical dashboard
   [string] $SelectVm,                   # target a specific VM folder for detailed inspection
+  [switch] $Force,                      # with -Detach: detach although a copy runs or the unmount failed
   [switch] $Yes,                        # no prompts
   [switch] $DryRun,                     # print actions, execute none
   [int]    $TimeoutSec = 90
@@ -194,32 +195,109 @@ function WslScript ([string] $Script) {
   } finally { Remove-Item $tmp -ErrorAction SilentlyContinue }
 }
 
+# LIVE, FREE (not mounted), STALE (reads return an error) or BUSY. vmfs6-fuse
+# answers one request at a time and retries bad sectors, so a slow answer is
+# normal during a rescue. Anything that is not clearly an error counts as BUSY.
 function Get-MountState ([string] $Path) {
-  $r = @(Wsl "grep -q -- ' $Path ' /proc/self/mountinfo && echo INTAB || echo NOTAB; ls -1 -- '$Path' >/dev/null 2>&1 && echo SERVING || echo DEAD")
-  $t = ($r -join ' ')
-  if ($t -match 'INTAB') {
-    if ($t -match 'SERVING') { return 'LIVE' }
-    return 'STALE'
-  }
-  return 'FREE'
+  $sh = @'
+grep -qF -- ' __PATH__ ' /proc/self/mountinfo || { echo NOTAB; exit 0; }
+timeout 8 ls -1 -- '__PATH__' >/dev/null 2>&1
+echo "LS=$?"
+'@
+  $t = (@(WslScript ($sh -replace '__PATH__', $Path)) -join ' ')
+  if ($t -match 'NOTAB')     { return 'FREE' }
+  if ($t -match 'LS=0\b')    { return 'LIVE' }
+  if ($t -match 'LS=[12]\b') { return 'STALE' }
+  return 'BUSY'
 }
 
-function Clear-StaleMount ([string] $Path) {
-  Wsl "pkill -f '[v]mfs6-fuse .*$Path' 2>/dev/null; pkill -f '[v]mfs-fuse .*$Path' 2>/dev/null; exit 0" | Out-Null
-  Wsl "fusermount -u -- '$Path' 2>/dev/null || umount -l -- '$Path' 2>/dev/null || umount -f -- '$Path' 2>/dev/null; exit 0" | Out-Null
+# Copies running in any window of this distro. The copier itself counts, because
+# between two disks neither ddrescue nor rsync is running.
+function Get-RunningCopy {
   $sh = @'
-for d in /proc/[0-9]*; do
-  [ -d "$d" ] || continue
-  p="${d#/proc/}"
-  if grep -q " __PATH__ " "$d/mountinfo" 2>/dev/null; then
-    nsenter -t "$p" -m -- fusermount -u -- '__PATH__' 2>/dev/null || nsenter -t "$p" -m -- umount -l -- '__PATH__' 2>/dev/null || true
-  fi
-done
+timeout 10 ps -eo pid=,comm=,args= 2>/dev/null | awk '
+  $2 == "rsync" && / --daemon/ { next }
+  $2 == "ddrescue" || $2 == "rsync" { print "COPY " $2 " (pid " $1 ")"; next }
+  $3 ~ /(^|\/)bash$/ && $4 ~ /(^|\/)vmfs-copy\.sh$/ { print "COPY vmfs-copy.sh (pid " $1 ")" }'
+[ "${PIPESTATUS[0]}" = 0 ] && echo SCANNED
 '@
-  $sh = $sh -replace '__PATH__', $Path
-  WslScript $sh | Out-Null
-  Start-Sleep -Milliseconds 300
-  Wsl "mkdir -p -- '$Path' 2>/dev/null; exit 0" | Out-Null
+  $lines = @(WslScript $sh | ForEach-Object { "$_".Trim() })
+  foreach ($l in $lines) { if ($l -match '^COPY (.+)$') { $Matches[1] } }
+  if ($lines -notcontains 'SCANNED') { 'unknown, because the WSL process list could not be read' }
+}
+
+function Show-RunningCopy ([string[]] $Copies) {
+  Bad "A copy may be using the datastore: $($Copies -join ', ')."
+  Inf '  Let it finish, or stop it in its own window. Close the copier if it is only'
+  Inf '  showing its menu. A stopped ddrescue copy continues from its map next time.'
+}
+
+# Unmounts without forcing anything. Returns $true once nothing serves the path.
+function Dismount-Datastore ([string] $Path) {
+  $sh = @'
+in_table() { grep -qF -- ' __PATH__ ' /proc/self/mountinfo; }
+if in_table; then
+  timeout 20 fusermount -u -- '__PATH__' 2>/dev/null || timeout 20 umount -- '__PATH__' 2>/dev/null
+fi
+in_table && { echo HELD; exit 0; }
+for i in 1 2 3 4 5; do
+  pgrep -f 'vmfs6*-fuse .* __PATH__( |$)' >/dev/null; rc=$?
+  [ "$rc" = 1 ] && { echo GONE; exit 0; }
+  sleep 1
+done
+[ "$rc" = 0 ] && echo SERVED
+'@
+  $t = (@(WslScript ($sh -replace '__PATH__', $Path)) -join ' ')
+  if ($t -match 'GONE') { Ok "$Path is not mounted."; return $true }
+  if ($t -match 'SERVED') {
+    Bad "vmfs6-fuse still serves $Path, probably from another WSL window."
+    Inf "  In that window:  $DIM sudo umount $Path$RS"
+  } elseif ($t -match 'HELD') {
+    Bad "$Path is still mounted, so something is holding it open."
+    Inf "  Find it:  $DIM wsl -u root -- lsof +f -- $Path$RS"
+    Inf "  ${DIM}A shell sitting inside the mount is a common cause.$RS"
+  } else {
+    Bad "Could not tell whether $Path was unmounted."
+  }
+  return $false
+}
+
+# $true when the drive may be detached: no copy running and nothing mounted.
+function Test-ReadyToDetach ([string] $Path, [bool] $Forced, [bool] $PlanOnly) {
+  $copies = @(Get-RunningCopy)
+  $ready  = $false
+  if ($copies.Count)  { Show-RunningCopy $copies }
+  elseif ($PlanOnly)  { Note "would unmount $Path if it is mounted"; $ready = $true }
+  else                { $ready = Dismount-Datastore $Path }
+
+  if ($ready) { return $true }
+  if ($PlanOnly) { Note 'A real run would stop here unless -Force is given.'; return $true }
+  if ($Forced) { Note '-Force: detaching anyway. Whatever is reading the drive will get errors.'; return $true }
+  Bad 'The drive was not detached.'
+  Inf "  ${DIM}To detach it anyway, use -Detach -Force. A running copy will fail.$RS"
+  return $false
+}
+
+# Takes an old mount away, after asking, so the path can be mounted again. This
+# ends vmfs6-fuse, so it never goes ahead during a copy. -Force does not change that.
+function Clear-OldMount ([string] $Path) {
+  $copies = @(Get-RunningCopy)
+  if ($copies.Count) { Show-RunningCopy $copies; return $false }
+  if ((Ask "No copy is running. Unmount ${Path}? [Y/n]" 'y') -notmatch '^[yY]') {
+    Note "Left $Path as it was."
+    return $false
+  }
+  $copies = @(Get-RunningCopy)
+  if ($copies.Count) { Show-RunningCopy $copies; return $false }
+  $sh = @'
+timeout 20 fusermount -u -- '__PATH__' 2>/dev/null || umount -l -- '__PATH__' 2>/dev/null || umount -f -- '__PATH__' 2>/dev/null
+sleep 0.3
+pkill -f 'vmfs6*-fuse .* __PATH__( |$)'
+sleep 0.3
+mkdir -p -- '__PATH__' 2>/dev/null
+'@
+  WslScript ($sh -replace '__PATH__', $Path) | Out-Null
+  return ((Get-MountState $Path) -eq 'FREE')
 }
 
 function Get-DriveIdentity ([string] $Base) {
@@ -258,45 +336,6 @@ echo "SYS_REV=$(cat /sys/block/__BASE__/device/rev 2>/dev/null)"
     BridgeSerial = "$($p['ID_USB_SERIAL_SHORT'])"
     FromUdev     = $fromUdev
   }
-}
-
-function Get-ShellSessions ([string] $Path) {
-  $sh = @'
-mine=$(readlink /proc/self/ns/mnt)
-for d in /proc/[0-9]*; do
-  c=$(tr '\000' ' ' < "$d/cmdline" 2>/dev/null)
-  case "$c" in *bash*|*zsh*|*fish*|*dash*) : ;; *) continue ;; esac
-  n=$(readlink "$d/ns/mnt" 2>/dev/null)
-  [ -n "$n" ] || continue
-  [ "$n" = "$mine" ] && continue
-  pid="${d#/proc/}"
-  if nsenter -t "$pid" -m -- ls -1 "__PATH__" >/dev/null 2>&1; then s=SEES; else s=BLIND; fi
-  echo "$n|$s|$pid|$(echo "$c" | cut -c1-48)"
-done | awk -F'|' '!seen[$1]++'
-'@
-  $sh = $sh -replace '__PATH__', $Path
-  $out = @()
-  foreach ($l in @(WslScript $sh)) {
-    $t = "$l".Trim()
-    if ($t -notmatch '^mnt:\[') { continue }
-    $f = $t -split '\|', 4
-    if ($f.Count -lt 4) { continue }
-    $out += [pscustomobject]@{ Ns = $f[0]; State = $f[1]; Pid = $f[2]; Cmd = $f[3] }
-  }
-  return $out
-}
-
-function Add-MountToSession ([string] $TargetPid, [string] $Dev, [string] $Path) {
-  Wsl "nsenter -t $TargetPid -m -- fusermount -u -- '$Path' 2>/dev/null || nsenter -t $TargetPid -m -- umount -l -- '$Path' 2>/dev/null; exit 0" | Out-Null
-  Wsl "nsenter -t $TargetPid -m -- mkdir -p -- '$Path' 2>&1; exit 0" | Out-Null
-  $out = Wsl "nsenter -t $TargetPid -m -- vmfs6-fuse '$Dev' '$Path' 2>&1; exit 0"
-  $seen = $false
-  for ($i = 0; $i -lt 12; $i++) {
-    $chk = "$(Wsl "nsenter -t $TargetPid -m -- ls -1 '$Path' >/dev/null 2>&1 && echo SEES || echo BLIND")"
-    if ($chk -match 'SEES') { $seen = $true; break }
-    Start-Sleep -Milliseconds 500
-  }
-  return @{ Ok = $seen; Out = $out }
 }
 
 function Get-UsbDiskMap {
@@ -1062,6 +1101,7 @@ function Show-InteractiveMenu {
   $mState = Get-MountState $Src
   $mountBadge = switch ($mState) {
     'LIVE'  { "$GR● Live Mount$RS $BD$Src$RS $DIM(vmfs6-fuse)$RS" }
+    'BUSY'  { "$YL● Busy$RS $BD$Src$RS $DIM(slow to answer, a copy may be running)$RS" }
     'STALE' { "$RD● Stale Mount$RS $DIM(mount left behind)$RS" }
     default { "$DIM○ Not Mounted$RS" }
   }
@@ -1105,7 +1145,7 @@ function Show-InteractiveMenu {
   Write-Host "  $BD└───────────────────────────────────────────────────────────────────────────────────┘$RS"
   Write-Host ''
 
-  $defaultChoice = if ($mState -eq 'LIVE') { '3' } else { '1' }
+  $defaultChoice = if ($mState -in 'LIVE', 'BUSY') { '3' } else { '1' }
   $c = Ask "Choose an action [1-7, Q] (default: $defaultChoice)" $defaultChoice
   return "$c".Trim()
 }
@@ -1163,7 +1203,7 @@ function Return-OrExit ([int]$Code = 0) {
       }
       '3' {
         $Test = $true
-        if ($script:isAdmin -and (Get-MountState $Src) -ne 'LIVE') {
+        if ($script:isAdmin -and (Get-MountState $Src) -notin 'LIVE', 'BUSY') {
           $Mount = $true
         }
       }
@@ -1174,7 +1214,7 @@ function Return-OrExit ([int]$Code = 0) {
       }
       '5' {
         $Inspect = $true
-        if ($script:isAdmin -and (Get-MountState $Src) -ne 'LIVE') {
+        if ($script:isAdmin -and (Get-MountState $Src) -notin 'LIVE', 'BUSY') {
           $Mount = $true
         }
       }
@@ -1256,6 +1296,12 @@ if ($DryRun) { Note '-DryRun: nothing will be changed.' }
 $testOk = $true
 if (($Inspect -or $Test) -and -not $Mount -and -not $Detach -and -not $Cycle) {
   $curState = Get-MountState $Src
+  if ($curState -eq 'BUSY' -and -not $DryRun) {
+    Bad "$Src is mounted but did not answer in time, so nothing was read."
+    Inf "  ${DIM}A copy may be running, or the drive is slow. Try again later.$RS"
+    Return-OrExit 1
+    continue menuLoop
+  }
   $isSim = ($DryRun -or ($curState -ne 'LIVE'))
   if ($Test) {
     $testOk = Test-VmfsFileSystem -Path $Src -Simulated:$isSim
@@ -1274,21 +1320,9 @@ if ($Detach -or $Cycle) {
   $wantRetest = ($Test -or $Cycle)
 
   Step '1.' 'Unmount the datastore inside WSL'
-  $m = Wsl "mountpoint -q '$Src' && echo MOUNTED || echo NO"
-  if ("$m" -match 'MOUNTED') {
-    if (-not $DryRun) {
-      Wsl "fusermount -u '$Src' 2>/dev/null || umount '$Src' 2>/dev/null" | Out-Null
-    }
-    $still = Wsl "mountpoint -q '$Src' && echo MOUNTED || echo NO"
-    if ("$still" -match 'MOUNTED') {
-      Note "$Src is still mounted, so something is holding it open."
-      Inf "  Find it:  $DIM wsl -u root -- lsof +f -- $Src$RS"
-      Inf "  ${DIM}A running copy, or a shell sitting inside the mount, is the usual cause.$RS"
-    } else {
-      Ok "Unmounted $Src."
-    }
-  } else {
-    Inf "$DIM$Src was not mounted.$RS"
+  if (-not (Test-ReadyToDetach $Src $Force $DryRun)) {
+    Return-OrExit 1
+    continue menuLoop
   }
 
   Step '2.' 'Detach the enclosure from WSL'
@@ -1306,6 +1340,9 @@ if ($Detach -or $Cycle) {
   if ($BusId) {
     if (Invoke-Step "usbipd detach --busid $BusId" { & usbipd detach --busid $BusId }) {
       OkDid "Detached $BusId."
+    } else {
+      Return-OrExit 1
+      continue menuLoop
     }
   }
 
@@ -1860,23 +1897,26 @@ if ("$have" -match 'NO') {
 
 $state = Get-MountState $Src
 
+if ($state -eq 'BUSY' -and -not $DryRun) {
+  Bad "$Src is mounted but did not answer in time. It was left alone."
+  Inf "  ${DIM}A copy may be running, or the drive is slow. Try again when it is done.$RS"
+  Return-OrExit 1
+  continue menuLoop
+}
+
 if ($state -eq 'STALE') {
-  Note "$Src is mounted but nothing answers for it. An earlier attach left it behind."
+  Note "$Src is mounted but reading it returns an error. An earlier attach may have left it behind."
   if ($DryRun) {
-    Note "would clear the stale mount at $Src"
-    $state = 'FREE'
+    Note "would ask to unmount $Src, unless a copy is running"
+  } elseif (-not (Clear-OldMount $Src)) {
+    Bad "$Src was not cleared, so the datastore was not mounted."
+    Inf "  See what serves it: $DIM wsl -u root -- ps -ef | grep vmfs$RS"
+    Return-OrExit 1
+    continue menuLoop
   } else {
-    Clear-StaleMount $Src
-    $state = Get-MountState $Src
-    if ($state -eq 'STALE') {
-      Bad "Could not clear the stale mount at $Src."
-      Inf "  See what holds it: $DIM wsl -u root -- ps -ef | grep vmfs$RS"
-      Inf "  Force it off:      $DIM wsl -u root -- umount -l $Src$RS"
-      Return-OrExit 1
-      continue menuLoop
-    }
-    Ok "Cleared the stale mount at $Src."
+    Ok "Cleared the old mount at $Src."
   }
+  $state = 'FREE'
 }
 
 if ($state -eq 'LIVE') {
@@ -1885,14 +1925,12 @@ if ($state -eq 'LIVE') {
   if ($srv -match '(/dev/[A-Za-z0-9]+)') { $srvDev = $Matches[1] }
   if (-not $DryRun -and $srvDev -and $srvDev -ne "/dev/$PartName") {
     Note "$Src is already mounted, but from $srvDev, not /dev/$PartName."
-    $ansR = Ask "Remount from /dev/$PartName? [Y/n]" 'y'
-    if ($ansR -match '^[nN]') {
-      Note "Left the existing mount in place. It is not the disk you just attached."
-    } else {
-      Clear-StaleMount $Src
-      $state = Get-MountState $Src
-      if ($state -ne 'FREE') { Die "Could not unmount $Src to remount it from /dev/$PartName." }
+    if (-not (Clear-OldMount $Src)) {
+      Bad "$Src still shows $srvDev, not the disk you just attached."
+      Return-OrExit 1
+      continue menuLoop
     }
+    $state = 'FREE'
   } elseif ($srvDev) {
     Ok "$Src is already mounted from $srvDev."
   } else {
@@ -1909,13 +1947,19 @@ if ($state -eq 'FREE') {
     $chk = Wait-For -Label "mount appears at $Src" -Seconds 15 -Test {
       return ((Get-MountState $Src) -eq 'LIVE')
     }
+    if (-not $chk -and (Get-MountState $Src) -eq 'BUSY') {
+      Bad "$Src is mounted but slow to answer. Try -Test in a few minutes."
+      Return-OrExit 1
+      continue menuLoop
+    }
     if (-not $chk) {
       Bad 'Mount failed.'
       foreach ($l in @($out)) { Inf "    $DIM$l$RS" }
       Inf ''
       Inf "  ${BD}Lun ID mismatch$RS warnings are normal. The disk moved to a different controller."
       Inf "  ${BD}Permission denied$RS means you are not root inside WSL."
-      Inf "  ${BD}Error stat()ing$RS means something still holds $Src. Clear it, then rerun:"
+      Inf "  ${BD}Error stat()ing$RS means something still holds $Src. If no copy is running,"
+      Inf "  clear it, then rerun:"
       Inf "     $DIM wsl -u root -- umount -l $Src$RS"
       Inf "  ${BD}Cannot open volume$RS usually means the wrong partition. Check the others:"
       Inf "     $DIM wsl -u root -- lsblk /dev/$SdName$RS"
@@ -1923,24 +1967,6 @@ if ($state -eq 'FREE') {
       continue menuLoop
     }
     Ok "Mounted /dev/$PartName at ${BD}$Src$RS."
-  }
-}
-
-$Blind = @()
-if (-not $DryRun) {
-  $Blind = @(Get-ShellSessions $Src | Where-Object { $_.State -eq 'BLIND' })
-  if ($Blind.Count -gt 0) {
-    Write-Host ''
-    Note "$($Blind.Count) WSL shell $(if ($Blind.Count -eq 1) { 'session is' } else { 'sessions are' }) open in a different mount namespace and cannot see this mount."
-    foreach ($b in $Blind) { Inf "    $DIM pid $($b.Pid)  $($b.Ns)  $($b.Cmd)$RS" }
-    $ansN = Ask 'Mount the datastore into those sessions too? [Y/n]' 'y'
-    if ($ansN -notmatch '^[nN]') {
-      foreach ($b in $Blind) {
-        $r = Add-MountToSession $b.Pid "/dev/$PartName" $Src
-        if ($r.Ok) { Ok "pid $($b.Pid) can now see $Src." }
-        else { Bad "Could not mount into the session at pid $($b.Pid)." }
-      }
-    }
   }
 }
 
@@ -1978,6 +2004,7 @@ Write-Host ''
 Inf "  ${BD}Next, inside WSL (or in your WSL terminal):$RS"
 Inf "     $DIM sudo ./vmfs-copy.sh --src $Src --dest $Dest$RS"
 Inf "  ${DIM}vmfs6-fuse owns this mount as root, so the copier only reads it under sudo.$RS"
+Inf "  ${DIM}If your WSL window does not show this mount, the copier offers to mount it there.$RS"
 Inf "  ${DIM}When the copy is done, unwind cleanly with:$RS"
 Inf "     $DIM .\vmfs-attach.ps1 -Detach$RS"
 Write-Host ''
