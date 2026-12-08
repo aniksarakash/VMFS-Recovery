@@ -14,11 +14,13 @@ BeforeAll {
   function Wsl        { throw 'not mocked: Wsl' }
   function WslScript  { throw 'not mocked: WslScript' }
   function Get-DriveMountState { throw 'not mocked: Get-DriveMountState' }
+  function Get-Disk   { param($Number) throw 'not mocked: Get-Disk' }
+  function Set-Disk   { param($Number, $IsOffline, $IsReadOnly, $ErrorAction) throw 'not mocked: Set-Disk' }
   function Ask        { throw 'not mocked: Ask' }
 
   $wanted = 'Human', 'Inf', 'Ok', 'Note', 'Bad', 'Get-SampleVerdict', 'Get-TestExitCode', 'Test-VmfsFileSystem',
     'Get-MountState', 'Get-RunningCopy', 'Show-RunningCopy', 'Dismount-Datastore', 'Test-ReadyToDetach', 'Clear-OldMount',
-    'Test-Destination'
+    'Test-Destination', 'Invoke-Step', 'OkDid', 'Protect-WindowsDisk', 'Protect-WslDisk', 'Invoke-DiskOnline'
   foreach ($f in $ast.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false)) {
     if ($f.Name -in $wanted) { . ([scriptblock]::Create($f.Extent.Text)) }
   }
@@ -220,5 +222,89 @@ Describe 'the destination check' {
     Read-Run { Test-Destination /mnt/data }
     $value | Should -Be @($false)
     Should -Invoke WslScript -Times 0
+  }
+}
+
+Describe 'the read-only flag in Windows' {
+  It 'reports read-only when Windows does' {
+    Mock Set-Disk { }
+    Mock Get-Disk { [pscustomobject]@{ IsReadOnly = $true } }
+    Read-Run { Protect-WindowsDisk 3 }
+    $value | Should -Be @($true)
+    $said  | Should -Match 'Set-Disk -Number 3 -IsReadOnly \$false'
+    Should -Invoke Set-Disk -Times 1 -Exactly -ParameterFilter { $Number -eq 3 -and $IsReadOnly -eq $true }
+  }
+  It 'carries on without claiming it when Windows refuses' {
+    Mock Set-Disk { throw 'removable media' }
+    Mock Get-Disk { [pscustomobject]@{ IsReadOnly = $false } }
+    Read-Run { Protect-WindowsDisk 3 }
+    $value | Should -Be @($false)
+    $said  | Should -Match 'does not report disk 3 as read-only'
+  }
+  It 'does not claim it when the call works but the flag stays off' {
+    Mock Set-Disk { }
+    Mock Get-Disk { [pscustomobject]@{ IsReadOnly = $false } }
+    Read-Run { Protect-WindowsDisk 3 }
+    $value | Should -Be @($false)
+  }
+}
+
+Describe 'the read-only flag in WSL' {
+  It 'gives <want> for "<out>"' -ForEach @(
+    @{ want = $true;  out = @('RO sde=1', 'RO sde8=1') }
+    @{ want = $false; out = @('RO sde=1', 'RO sde8=0') }
+    @{ want = $false; out = @('RO sde=') }
+    @{ want = $false; out = @() }
+    @{ want = $false; out = @('NOTUSB') }
+  ) {
+    Mock WslScript { $out }
+    Read-Run { Protect-WslDisk sde }
+    $value | Should -Be @($want)
+  }
+}
+
+Describe 'bringing a disk online' {
+  BeforeEach {
+    $script:one = [pscustomobject]@{ Number = 3; FriendlyName = 'Test Drive'; Size = 500GB }
+    $script:two = [pscustomobject]@{ Number = 4; FriendlyName = 'Other Drive'; Size = 1TB }
+    Mock Set-Disk { }
+    Mock Protect-WindowsDisk { $true }
+  }
+  It 'names the disk in the question, and no is the default' {
+    Mock Ask { 'n' }
+    Read-Run { Invoke-DiskOnline @($one) -1 }
+    $value | Should -Be @($false)
+    Should -Invoke Ask -Times 1 -Exactly -ParameterFilter { "$args" -match 'disk 3 \(Test Drive, 500G\).* n$' }
+    Should -Invoke Set-Disk -Times 0
+  }
+  It 'sets it read-only and brings it online after a yes' {
+    Mock Ask { 'y' }
+    Read-Run { Invoke-DiskOnline @($one) -1 }
+    $value | Should -Be @($true)
+    Should -Invoke Protect-WindowsDisk -Times 1 -Exactly
+    Should -Invoke Set-Disk -Times 1 -Exactly -ParameterFilter { $Number -eq 3 -and $IsOffline -eq $false }
+  }
+  It 'with -Yes, needs the disk number' {
+    $Yes = $true
+    Mock Ask { $args[1] }
+    Read-Run { Invoke-DiskOnline @($one) -1 }
+    $value | Should -Be @($false)
+    Should -Invoke Set-Disk -Times 0
+    Read-Run { Invoke-DiskOnline @($one) 3 }
+    $value | Should -Be @($true)
+  }
+  It 'touches neither of two disks unless one is chosen' {
+    Mock Ask { $args[1] }
+    Read-Run { Invoke-DiskOnline @($one, $two) -1 }
+    $value | Should -Be @($false)
+    Should -Invoke Set-Disk -Times 0
+  }
+}
+
+Describe 'detach and the Windows disk' {
+  It 'brings a disk online only in the function that asks' {
+    [regex]::Matches($text, 'Set-Disk [^\r\n]*-IsOffline \$false -ErrorAction').Count | Should -Be 1
+    [regex]::Matches($text, '\{ Set-Disk [^\r\n]*-IsOffline \$false').Count | Should -Be 1
+    $text.Contains('if ($off.Count -and $Online) {') | Should -BeTrue
   }
 }

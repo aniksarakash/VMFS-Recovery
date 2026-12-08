@@ -23,7 +23,8 @@
 #   .\vmfs-attach.ps1 -Inspect             # select and view datastore contents & VM details
 #   .\vmfs-attach.ps1 -Test                # read a sample of the mounted datastore; exits 1 if it fails or cannot run
 #   .\vmfs-attach.ps1 -Cycle               # full cycle: unmount, detach, re-attach, mount & test
-#   .\vmfs-attach.ps1 -Detach              # reverse it: unmount, detach, online (with re-test option)
+#   .\vmfs-attach.ps1 -Detach              # reverse it: unmount, detach; the disk stays offline in Windows
+#   .\vmfs-attach.ps1 -Detach -Online      # also bring the disk online, after a question
 #   .\vmfs-attach.ps1 -Detach -Test        # detach and immediately re-attach to test filesystem
 #   .\vmfs-attach.ps1 -BusId 1-7 -Mount -Yes
 #   .\vmfs-attach.ps1 -DiskNumber 1 -Mount
@@ -41,7 +42,8 @@ param(
   [string] $Src  = '/mnt/vmfs',         # where to mount the datastore inside WSL
   [string] $Dest = '/mnt/d',            # destination drive, used in the closing hint
   [switch] $Mount,                      # also run vmfs6-fuse
-  [switch] $Detach,                     # undo: unmount, usbipd detach, online disk
+  [switch] $Detach,                     # undo: unmount, usbipd detach; the disk stays offline
+  [switch] $Online,                     # with -Detach: bring the disk online, after a question
   [Alias('Check', 'TestFs')]
   [switch] $Test,                       # sample reads from the mounted datastore; exit 1 if they fail or cannot run
   [Alias('Reattach', 'Reset', 'DetachAndTest')]
@@ -375,6 +377,82 @@ echo "SYS_REV=$(cat /sys/block/__BASE__/device/rev 2>/dev/null)"
     BridgeSerial = "$($p['ID_USB_SERIAL_SHORT'])"
     FromUdev     = $fromUdev
   }
+}
+
+# Sets the Windows read-only flag and reports only what Windows says afterwards.
+# Windows may refuse this for removable media. The flag protects the disk while
+# Windows holds it, not while WSL does.
+function Protect-WindowsDisk ([int] $Number) {
+  $null = Invoke-Step "set disk $Number read-only in Windows" { Set-Disk -Number $Number -IsReadOnly $true -ErrorAction Stop }
+  if ($DryRun) { return $true }
+  $d = Get-Disk -Number $Number -ErrorAction SilentlyContinue
+  if ($d -and $d.IsReadOnly) {
+    Ok "Windows reports disk $Number as read-only."
+    Inf "  ${DIM}To clear that later:  Set-Disk -Number $Number -IsReadOnly `$false$RS"
+    return $true
+  }
+  Note "Windows does not report disk $Number as read-only, so Windows could write to it while it is online."
+  return $false
+}
+
+# Makes Linux refuse ordinary writes to the disk and its partitions. Only for a USB
+# disk: the search by size could also match a WSL virtual disk.
+function Protect-WslDisk ([string] $Name) {
+  $sh = @'
+case "$(readlink -f '/sys/block/__NAME__')" in */usb[0-9]*) ;; *) echo NOTUSB; exit 0 ;; esac
+for n in $(lsblk -ln -o NAME '/dev/__NAME__' 2>/dev/null); do
+  blockdev --setro "/dev/$n" 2>/dev/null
+  echo "RO $n=$(blockdev --getro "/dev/$n" 2>/dev/null)"
+done
+'@
+  $lines = @(WslScript ($sh -replace '__NAME__', $Name) | ForEach-Object { "$_".Trim() })
+  if ($lines -contains 'NOTUSB') {
+    Note "/dev/$Name does not look like a USB disk, so it was not set read-only. Check that it is the right one."
+    return $false
+  }
+  $all = @($lines -match '^RO ')
+  $bad = @($all -notmatch '=1$' | ForEach-Object { $_ -replace '^RO (.*)=.*$', '/dev/$1' })
+  if ($all.Count -and -not $bad.Count) {
+    Ok "Linux reports /dev/$Name and its partitions as read-only."
+    return $true
+  }
+  Note "Could not confirm read-only in WSL for $(if ($bad.Count) { $bad -join ', ' } else { "/dev/$Name" })."
+  Inf "  ${DIM}vmfs6-fuse still opens the disk read-only, but nothing stops another command.$RS"
+  return $false
+}
+
+# USB disks that Windows holds offline. After a detach they take a moment to return.
+function Get-OfflineUsbDisk ([int] $Number, [int] $Tries = 10) {
+  for ($i = 0; $i -lt $Tries; $i++) {
+    if ($i) { Start-Sleep -Seconds 1 }
+    $off = @(Get-Disk -ErrorAction SilentlyContinue | Where-Object {
+      $_.IsOffline -and $_.BusType -eq 'USB' -and ($Number -lt 0 -or $_.Number -eq $Number) })
+    if ($off.Count) { return $off }
+  }
+}
+
+# Brings one disk online, only after a question that names it. -Yes skips the
+# question only when the disk was chosen with -DiskNumber.
+function Invoke-DiskOnline ([object[]] $Disks, [int] $Number) {
+  if ($Disks.Count -gt 1) {
+    $pick  = Ask 'Bring which disk online? Disk number, or Enter for none' 'none'
+    $Disks = @($Disks | Where-Object { "$($_.Number)" -eq "$pick" })
+  }
+  if ($Disks.Count -ne 1) { Bad 'No disk was chosen, so none was brought online.'; return $false }
+  $d = $Disks[0]
+  $name = "disk $($d.Number) ($($d.FriendlyName), $(Human $d.Size))"
+  if (-not $DryRun -and -not ($Yes -and $Number -ge 0)) {
+    Note 'If this is the source drive, keep it offline until the copies have been checked.'
+    if ((Ask "Bring $name online in Windows? [y/N]" 'n') -notmatch '^[yY]') {
+      Note "Left $name offline."
+      if ($Yes) { Inf "  ${DIM}With -Yes, name the disk with -DiskNumber.$RS" }
+      return $false
+    }
+  }
+  $null = Protect-WindowsDisk $d.Number
+  if (-not (Invoke-Step "bring $name online" { Set-Disk -Number $d.Number -IsOffline $false -ErrorAction Stop })) { return $false }
+  OkDid "Brought $name online. Do not format it or let Windows repair it."
+  return $true
 }
 
 function Get-UsbDiskMap {
@@ -1175,7 +1253,7 @@ function Show-InteractiveMenu {
   Write-Host "  $BD│$RS      $DIM Select VM folders, inspect vCPU/RAM badges, disk sizes & copy commands$RS      $BD│$RS"
   Write-Host "  $BD│$RS                                                                                 $BD│$RS"
   Write-Host "  $BD│$RS  $CY$BD[6]$RS  $BR_RD$BD⏹️  Detach Drive Cleanly$RS                                                        $BD│$RS"
-  Write-Host "  $BD│$RS      $DIM Unmount from WSL, detach usbipd, and bring disk back online in Windows$RS      $BD│$RS"
+  Write-Host "  $BD│$RS      $DIM Unmount from WSL and detach usbipd. The disk stays offline in Windows.$RS      $BD│$RS"
   Write-Host "  $BD│$RS                                                                                 $BD│$RS"
   Write-Host "  $BD│$RS  $CY$BD[7]$RS  $BR_WH$BD📋 Dry-Run Simulation$RS                                                          $BD│$RS"
   Write-Host "  $BD│$RS      $DIM Preview complete execution plan and commands without making changes$RS         $BD│$RS"
@@ -1396,7 +1474,7 @@ if ($Detach -or $Cycle) {
   if ($wantRetest) {
     Write-Host ''
     Ok 'Drive detached cleanly.'
-    Note 'Leaving the disk offline in Windows so Windows will not lock it or prompt to format.'
+    Note 'Leaving the disk offline in Windows, so Windows does not use it.'
     Inf "  ${DIM}Waiting for USB controller to settle before re-attaching...$RS"
     if (-not $DryRun) { Start-Sleep -Seconds 2 }
     $Detach = $false
@@ -1404,38 +1482,31 @@ if ($Detach -or $Cycle) {
     $Test   = $true
     # Proceeds below into Step 1/2/3/4 to re-attach, mount, and test filesystem
   } else {
-    Step '3.' 'Bring the disk back online in Windows'
-    $off = @(Get-Disk -ErrorAction SilentlyContinue | Where-Object { $_.IsOffline -and $_.BusType -eq 'USB' })
-    if ($DiskNumber -ge 0) {
-      $off = @($off | Where-Object { $_.Number -eq $DiskNumber })
-    } elseif ($off.Count -gt 1) {
-      # Onlining is not a safe default here. Another offline USB disk may be a
-      # second staged datastore, or one the operator offlined deliberately, and
-      # Windows offers to format a VMFS disk the moment it comes online.
-      Note "$($off.Count) USB disks are offline: $(($off.Number) -join ', ')."
-      foreach ($d in $off) { Inf "    disk $($d.Number): $($d.FriendlyName) $DIM$(Human $d.Size)$RS" }
-      $which = Ask 'Online which one? Disk number, "all", or Enter to leave them all offline [none]' 'none'
-      if ($which -match '^\s*none\s*$' -or [string]::IsNullOrWhiteSpace($which)) {
-        $off = @()
-        Note 'Left every disk offline.'
-      } elseif ($which -notmatch '^\s*all\s*$') {
-        if ("$which" -notmatch '^\s*\d+\s*$') { Die "'$which' is not a disk number." }
-        $off = @($off | Where-Object { $_.Number -eq [int]("$which".Trim()) })
-      }
+    Step '3.' 'The disk in Windows'
+    $detachCode = 0
+    $off = @(Get-OfflineUsbDisk $DiskNumber $(if ($DryRun) { 1 } else { 10 }))
+    if ($off.Count -eq 0) {
+      Note 'Windows lists no matching offline USB disk. If the drive is connected, it may be online.'
+      Inf "  ${DIM}Check with Get-Disk, and do not format it or let Windows repair it.$RS"
+      if ($Online -and -not $DryRun) { $detachCode = 1 }
     }
-    if ($off.Count -eq 0) { Inf "${DIM}No offline USB disk to bring back.$RS" }
     foreach ($d in $off) {
-      Inf "Disk $($d.Number): $($d.FriendlyName) $DIM$(Human $d.Size)$RS"
-      if (Invoke-Step "online disk $($d.Number)" { Set-Disk -Number $d.Number -IsOffline $false }) {
-        OkDid "Disk $($d.Number) online."
-      }
+      $ro = if ($d.IsReadOnly) { 'read-only' } else { 'NOT read-only' }
+      Inf "Disk $($d.Number): $($d.FriendlyName) $DIM$(Human $d.Size)$RS  offline, $ro"
+    }
+    if ($off.Count -and $Online) {
+      if (-not (Invoke-DiskOnline $off $DiskNumber) -and -not $DryRun) { $detachCode = 1 }
+    } elseif ($off.Count) {
+      Inf "  ${DIM}Left offline, so Windows does not use it. To bring a disk online later:$RS"
+      Inf "     $DIM Set-Disk -Number N -IsOffline `$false$RS"
+      Inf "  ${DIM}To make it writable again, once you no longer need its contents:$RS"
+      Inf "     $DIM Set-Disk -Number N -IsReadOnly `$false$RS"
     }
     Write-Host ''; Hr
     if ($DryRun) { Note 'Plan complete. Nothing was changed, because -DryRun was set.' }
-    else { Ok 'Detach complete.' }
-    Note 'Leave the VMFS disk offline in Windows if you plan to reattach it. While it is online, Windows will offer to format it.'
+    else { Ok 'Detach finished.' }
     Write-Host ''
-    Return-OrExit 0
+    Return-OrExit $detachCode
     continue menuLoop
   }
 }
@@ -1450,6 +1521,7 @@ Step '1.' 'Take the VMFS disk offline in Windows'
 if ($AlreadyAttached) {
   Ok "$($preAtt[0].BusId) is already attached to WSL, so Windows no longer owns this disk."
   Inf "  ${DIM}Nothing to offline. Skipping to the WSL side.$RS"
+  Note 'The Windows read-only flag cannot be set while WSL has the disk.'
   if (-not $BusId) { $BusId = $preAtt[0].BusId }
   $DiskNumber = -1
   $DiskSize   = 0
@@ -1667,9 +1739,11 @@ if ($AlreadyAttached) {
           continue menuLoop
         }
       }
+      $null = Protect-WindowsDisk $DiskNumber
     } else {
       Ok "Windows Storage holds no active filesystem lock on this device (media unloaded/raw)."
       Inf "  ${DIM}No Windows volume to offline. Device is ready for WSL passthrough.$RS"
+      Note 'The Windows read-only flag was not set, because Windows lists no disk to set it on.'
     }
   }
 }
@@ -1890,6 +1964,9 @@ if ($DryRun) {
     Ok "Datastore partition: ${BD}/dev/$PartName$RS $DIM($(Human $best))$RS"
   }
 }
+
+if ($DryRun) { Note "would set /dev/$SdName and its partitions read-only in WSL" }
+else { $null = Protect-WslDisk $SdName }
 
 #==============================================================================
 # STEP 4. Mount VMFS6 & View Datastore Contents
