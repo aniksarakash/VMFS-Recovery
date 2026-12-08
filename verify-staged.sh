@@ -390,7 +390,8 @@ check_3_descriptor_agreement() {
     f=$(vmx_for "$dir" "$n")
     [[ -f $f ]] && while IFS= read -r d; do
       [[ -f "$dir/${d##*/}" ]] || $missing "$n: the .vmx uses $d, which is not in $dir"
-      [[ ! -f "$dir/${d##*/}" ]] || is_descriptor "$dir/${d##*/}"         || $missing "$n: the .vmx uses $d, which is not a valid disk descriptor"
+      [[ ! -f "$dir/${d##*/}" ]] || is_descriptor "$dir/${d##*/}" \
+        || $missing "$n: the .vmx uses $d, which is not a valid disk descriptor"
     done < <(tr -d '\r' < "$f" | sed -nE 's/^[a-z]+[0-9]+:[0-9]+\.fileName[[:space:]]*=[[:space:]]*"(.*\.vmdk)".*/\1/Ip')
     check_snapshot_chain "$n"
   done

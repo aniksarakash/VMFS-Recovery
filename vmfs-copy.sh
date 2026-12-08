@@ -1,25 +1,26 @@
 #!/usr/bin/env bash
 #===============================================================================
-# vmfs-copy.sh - interactive VMFS -> destination VM recovery copier
+# vmfs-copy.sh - copies VM folders from a mounted VMFS datastore
 #
-# Pulls VM folders off a mounted VMFS datastore onto a destination drive:
-# large disk images go through ddrescue (retries + resumable via mapfile),
-# small metadata files go through rsync. Live progress bar for both.
+# Large disk images go through ddrescue, which works around unreadable sectors
+# and can continue from its map. Everything else goes through rsync.
 #
-# Run inside WSL2, AFTER vmfs6-fuse has mounted the datastore.
-# Companion to the VMFS-on-USB Recovery & ESXi 8 Restore Playbook.
+# Run inside WSL2 with the source disk attached. If the datastore is not mounted,
+# the script offers to mount it. Guide: docs/walkthrough.md
 #
-#   ./vmfs-copy.sh                          # interactive menu & dashboard
+# In a terminal the menu opens first, unless --all or --yes is given.
+#
+#   ./vmfs-copy.sh                          # menu
 #   ./vmfs-copy.sh --all --yes              # copy everything, no prompts
 #   ./vmfs-copy.sh --src /mnt/vmfs --dest /mnt/d
-#   ./vmfs-copy.sh --vm "VM_Folder"         # copy only this VM
-#   ./vmfs-copy.sh --dry-run                # show the plan, copy nothing
+#   ./vmfs-copy.sh --vm "VM_Folder" --yes   # copy only this VM, no prompts
+#   ./vmfs-copy.sh --all --dry-run          # show the plan, copy nothing
 #   ./vmfs-copy.sh --no-ddrescue            # rsync everything (faster, no retry)
 #   ./vmfs-copy.sh --big-mb 512             # ddrescue threshold
 #   ./vmfs-copy.sh --keep-logs              # also copy vmware-*.log
 #   ./vmfs-copy.sh --no-sudo                # already root / source readable
 #   ./vmfs-copy.sh --mapdir /mnt/d/.maps    # where ddrescue mapfiles live
-#   ./vmfs-copy.sh --menu                   # force interactive menu mode
+#   ./vmfs-copy.sh --menu                   # open the menu
 #   ./vmfs-copy.sh --allow-local-dest       # destination may be a Linux folder
 #   ./vmfs-copy.sh --refresh-vmx            # replace .vmx files you have edited
 #   ./vmfs-copy.sh --vm NAME --adopt-map F  # continue from map F, which you know is right
@@ -59,7 +60,7 @@ SUDO="sudo"                       # ensure_sudo settles this once privileges are
 #------------------------------------------------------------------------------
 # Arg parsing
 #------------------------------------------------------------------------------
-usage() { sed -n '2,28p' "$0" | sed 's/^#\{1,\} \{0,1\}//'; exit 0; }
+usage() { sed -n '3,29p' "$0" | sed 's/^#\{1,\} \{0,1\}//'; exit 0; }
 
 ORIG_ARGS=("$@")
 
@@ -175,7 +176,14 @@ cleanup() {
   printf '\033[?25h'
 }
 trap cleanup EXIT
-trap 'printf "\n"; err "Interrupted. Recovery progress is safely preserved on disk."; exit 130' INT TERM
+trap 'printf "\n"; err "Interrupted. $(resume_hint)"; exit 130' INT TERM
+
+resume_hint() {
+  local how='Run the copier again'
+  ((RESTART)) && how+=' without --restart, or it starts over,'
+  if ((USE_DDRESCUE)); then how+=' to continue an unfinished image from its map.'; else how+=' to finish the copy.'; fi
+  printf '%s' "$how"
+}
 
 #------------------------------------------------------------------------------
 # Preflight & Escalation
@@ -548,22 +556,11 @@ check_single_vm_target() {
 
 # Attach runbook guidance when datastore is unmounted
 attach_help() {
-  local dev
-  dev=$(detect_vmfs_device 2>/dev/null) || dev=''
   printf '\n  %s\n' "${B}The datastore must be attached and mounted before copying:${R}"
   printf '  %s\n' \
-    "  ${CY}1.${R} Windows PowerShell (Admin) - launch the attach helper:" \
-    "       .\\vmfs-attach.ps1" \
-    "" \
-    "  ${CY}2.${R} Or attach manually from Windows Admin PowerShell:" \
-    "       usbipd attach --wsl --busid <BUSID>" \
-    "" \
-    "  ${CY}3.${R} Mount VMFS6 inside WSL (read-only FUSE driver):" \
-    "       sudo mkdir -p $SRC" \
-    "       sudo vmfs6-fuse ${dev:-/dev/sdX1} $SRC" \
+    "  In an administrator PowerShell on Windows:  .\\vmfs-attach.ps1 -Mount" \
+    "  To do it by hand, follow docs/walkthrough.md, section 2." \
     ""
-  [[ -n $dev ]] && printf '  %s\n\n' \
-    "${DIM}${dev} is the VMFS partition WSL can see right now.${R}"
   return 0
 }
 
@@ -573,8 +570,8 @@ attach_help() {
 show_header() {
   printf '\n'
   printf '  %s╔══════════════════════════════════════════════════════════════════════════╗%s\n' "$CY" "$R"
-  printf '  %s║%s     %sVMFS-6 DISK IMAGE EXTRACTION & DATASTORE RECOVERY ENGINE%s          %s║%s\n' "$CY" "$R" "$B$WH" "$R" "$CY" "$R"
-  printf '  %s║%s     %sRead-Only Source Extraction  •  ddrescue Resumable  •  rsync%s      %s║%s\n' "$CY" "$R" "$DIM" "$R" "$CY" "$R"
+  printf '  %s║%s     %sVMFS6 VM copier%s                                                      %s║%s\n' "$CY" "$R" "$B$WH" "$R" "$CY" "$R"
+  printf '  %s║%s     %sThe source is only read  •  ddrescue  •  rsync%s                       %s║%s\n' "$CY" "$R" "$DIM" "$R" "$CY" "$R"
   printf '  %s╚══════════════════════════════════════════════════════════════════════════╝%s\n' "$CY" "$R"
 }
 
@@ -663,7 +660,7 @@ show_environment_card() {
   printf '  %s│%s    Details:        %-53.53s %s│%s\n' "$BD" "$R" "$src_detail" "$BD" "$R"
   printf '  %s│%s  Destination:      %-53s %s│%s\n' "$BD" "$R" "$DEST" "$BD" "$R"
   printf '  %s│%s    Free Space:     %-20s %-32b %s│%s\n' "$BD" "$R" "$(human "$d_free") available" "$gauge_str" "$BD" "$R"
-  printf '  %s│%s  Recovery Vault:   %-53s %s│%s\n' "$BD" "$R" "$MAPDIR" "$BD" "$R"
+  printf '  %s│%s  Map folder:       %-53s %s│%s\n' "$BD" "$R" "$MAPDIR" "$BD" "$R"
   printf '  %s│%s    Mapfiles:       %-53s %s│%s\n' "$BD" "$R" "$n_maps session mapfile(s) on disk" "$BD" "$R"
   printf '  %s│%s  Engines:          ddrescue: %-18b rsync: %-14b %s│%s\n' "$BD" "$R" "$ddr_st" "$rsync_st" "$BD" "$R"
   printf '  %s│%s  Copy Config:      Big disk threshold: %-6s MB | Keep logs: %-3s       %s│%s\n' "$BD" "$R" "$BIG_MB" "$( ((KEEP_LOGS)) && echo YES || echo NO )" "$BD" "$R"
@@ -853,7 +850,7 @@ inspect_datastore_detailed() {
 }
 
 view_mapfiles() {
-  printf '\n%s\n' "${B}ddrescue Recovery Vault & Session Logs ($MAPDIR):${R}"
+  printf '\n%s\n' "${B}ddrescue maps and logs ($MAPDIR):${R}"
   hr
   if [[ ! -d $MAPDIR ]]; then
     warn "Mapfile directory '$MAPDIR' does not exist yet."
@@ -1255,7 +1252,7 @@ copy_big() {
   read -r good lost pending < <(map_tally "$mf" "$total")
   if ((pending > 0)); then
     printf '\n'
-    err "$label is not finished: $pending bytes are still unread. Run the copy again to continue."
+    err "$label is not finished: $pending bytes are still unread. $(resume_hint)"
     return 1
   fi
   if ((lost > 0)); then
@@ -1350,7 +1347,7 @@ unlock_dest() { local fd; for fd in "${LOCK_FDS[@]}"; do exec {fd}<&-; done; LOC
 
 # Execute copy for the given array of indices in SEL
 execute_copy() {
-  local count=0
+  local count=0 unfinished=0
   local DONE=() LOSSY=() FAILED=() BIG=()
   local -A REFUSED=() USED=() CLAIMED=()
   local SOURCE_UUID='' ASIDE=0 CONTINUED origin key
@@ -1549,7 +1546,7 @@ execute_copy() {
 
     sizes_match "$sdir" "$ddir" "${KEEP[@]:-}" || folder_rc=1
 
-    if   ((folder_rc));    then FAILED+=("$name")
+    if   ((folder_rc));    then FAILED+=("$name"); unfinished=1
     elif ((folder_lossy)); then LOSSY+=("$name")
     else                        DONE+=("$name")
     fi
@@ -1564,9 +1561,8 @@ execute_copy() {
   for n in "${LOSSY[@]:-}";  do [[ -n $n ]] && warn "$n copied with unreadable areas - some of its data is lost"; done
   for n in "${FAILED[@]:-}"; do [[ -n $n ]] && err "$n is not complete - see the messages above and the logs in $MAPDIR"; done
   hr
-  info "ddrescue mapfiles are safely preserved in ${B}$MAPDIR${R}."
-  info "Rerunning resumes cleanly without repeating finished bytes."
-  info "Run ${CY}./verify-staged.sh${R} next to audit descriptors, MBR/GPT headers, and VM configuration."
+  ((unfinished && USE_DDRESCUE)) && info "Maps are in ${B}$MAPDIR${R}. $(resume_hint)"
+  info "Next, ${CY}./verify-staged.sh${R} checks the copies on $DEST."
   printf '\n'
 
   ((partial)) && err "The folder list was not complete, so VMs may be missing from this copy."

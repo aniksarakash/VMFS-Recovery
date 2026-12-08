@@ -19,6 +19,7 @@ old_copy restart; known; run restart --restart
 check "--restart copies the disk again" '(( rc == 0 )) && ! kept'
 check "the old image and its map are moved together" \
   'aside vm-flat.vmdk && aside "*.map" && grep -q ooo "$dest"/.vmfs-recovery/set-aside/*/vm-flat.vmdk'
+check "a finished copy is not told to run again" '! said "Run the copier again"'
 run restart --restart
 check "a second --restart keeps both old copies" '(( rc == 0 )) && (( $(ls -d "$dest"/.vmfs-recovery/set-aside/*/ | wc -l) == 2 ))'
 old_copy space; FREE=1000 run space --restart
@@ -27,6 +28,8 @@ old_copy rsync; run rsync --restart --no-ddrescue
 check "--restart without ddrescue is refused" '(( rc == 1 )) && kept'
 old_copy stuck; known; printf '#!/usr/bin/env bash\nexit 1\n' > "$bin/mv"; chmod +x "$bin/mv"; run stuck --restart; rm "$bin/mv"
 check "nothing is copied when the old files cannot be moved" '(( rc == 1 )) && kept && [[ ! -e $dest/vm/vm.vmx ]]'
+old_copy again; known; LAST_BLOCK='*' run again --restart
+check "an unfinished --restart is continued without --restart" '(( rc == 1 )) && said "again without --restart"'
 
 # A copy made by this version, then its image is marked so a new copy shows.
 own_copy() {
@@ -47,7 +50,7 @@ untouched() { (( rc == 1 )) && kept && [[ -s $map && ! -e $dest/vm/vm.nvram ]] &
 own_copy same; run same
 check "a copy of the same disk is continued" '(( rc == 0 )) && kept && [[ -s $dest/vm/vm.nvram ]]'
 own_copy second; UUID=bbbb-2 run second
-check "a second datastore does not touch the first copy" 'untouched && said "vmfs_uuid was aaaa-1 and is now bbbb-2"'
+check "a second datastore does not touch the first copy" 'untouched && ! said "Run the copier again" && said "vmfs_uuid was aaaa-1 and is now bbbb-2"'
 UUID=bbbb-2 run second --adopt-map "$map"
 check "--adopt-map cannot override another datastore" 'untouched'
 UUID=none run second
