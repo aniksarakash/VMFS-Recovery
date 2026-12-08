@@ -21,7 +21,7 @@
 #   .\vmfs-attach.ps1 -Mount               # detect + offline + attach + mount VMFS6
 #   .\vmfs-attach.ps1 -Mount -Inspect      # mount + select & view contents with visual effects
 #   .\vmfs-attach.ps1 -Inspect             # select and view datastore contents & VM details
-#   .\vmfs-attach.ps1 -Test                # verify VMFS6 filesystem health, metadata & readability
+#   .\vmfs-attach.ps1 -Test                # read a sample of the mounted datastore; exits 1 if it fails or cannot run
 #   .\vmfs-attach.ps1 -Cycle               # full cycle: unmount, detach, re-attach, mount & test
 #   .\vmfs-attach.ps1 -Detach              # reverse it: unmount, detach, online (with re-test option)
 #   .\vmfs-attach.ps1 -Detach -Test        # detach and immediately re-attach to test filesystem
@@ -43,7 +43,7 @@ param(
   [switch] $Mount,                      # also run vmfs6-fuse
   [switch] $Detach,                     # undo: unmount, usbipd detach, online disk
   [Alias('Check', 'TestFs')]
-  [switch] $Test,                       # test VMFS filesystem health, metadata & readability
+  [switch] $Test,                       # sample reads from the mounted datastore; exit 1 if they fail or cannot run
   [Alias('Reattach', 'Reset', 'DetachAndTest')]
   [switch] $Cycle,                      # full cycle: unmount, detach, re-attach, mount & test
   [Alias('View', 'Tree', 'Browse')]
@@ -754,8 +754,21 @@ PYEOF
 }
 
 #------------------------------------------------------------------------------
-# VMFS6 Filesystem Health & Integrity Diagnostic Test
+# Sample read test. It reads the start of each file, so it can show that a mount
+# answers, never that a whole disk image is readable.
 #------------------------------------------------------------------------------
+function Get-SampleVerdict ($Info, [bool] $SystemFilesOk) {
+  if (-not $Info.mounted -or -not $Info.healthy -or -not $SystemFilesOk) { return 'FAILED' }
+  if ($Info.descriptors_ok -gt 0 -or $Info.io_test_ok -gt 0) { return 'PASSED' }
+  return 'EMPTY'
+}
+
+# -DryRun only shows the plan, so it is not a failed test.
+function Get-TestExitCode ([bool] $Passed, [bool] $PlanOnly) {
+  if ($Passed -or $PlanOnly) { return 0 }
+  return 1
+}
+
 function Test-VmfsFileSystem {
   param(
     [string] $Path = '/mnt/vmfs',
@@ -765,24 +778,24 @@ function Test-VmfsFileSystem {
 
   Write-Host ''
   Write-Host "  $BD╔══════════════════════════════════════════════════════════════════════════╗$RS"
-  Write-Host "  $BD║  $CY VMFS6 FILESYSTEM HEALTH & INTEGRITY CHECK $RS$BD                                ║$RS"
+  Write-Host "  $BD║  $CY VMFS6 DATASTORE SAMPLE READ TEST $RS$BD                                      ║$RS"
   Write-Host "  $BD╚══════════════════════════════════════════════════════════════════════════╝$RS"
   Write-Host ''
 
   if ($Simulated) {
-    Write-Host "  $RD$BD*** NOT A REAL RESULT - THE DATASTORE IS NOT MOUNTED ***$RS"
+    Write-Host "  $RD$BD*** NOT A REAL RESULT - NOTHING WAS READ ***$RS"
     Write-Host ''
-    Note "Nothing was read from $Path. The lines below are an example of what a"
-    Note 'healthy report looks like, so you can see the shape of the output.'
+    Note "Nothing was read from $Path. The lines below list what the test"
+    Note 'does on a mounted datastore.'
     Write-Host ''
     Inf "  ${DIM}[example] VMFS6 Magic & Signatures : would confirm the volume UUID$RS"
     Inf "  ${DIM}[example] FUSE Mountpoint          : would confirm vmfs6-fuse is serving $Path$RS"
-    Inf "  ${DIM}[example] Volume Allocation Headers: would verify .vh.sf / .sbc.sf / .fdc.sf$RS"
-    Inf "  ${DIM}[example] Directory Inodes         : would traverse every VM folder$RS"
-    Inf "  ${DIM}[example] VM Descriptors           : would read each .vmx and .vmdk$RS"
-    Inf "  ${DIM}[example] Block Storage I/O        : would sample each -flat.vmdk extent$RS"
+    Inf "  ${DIM}[example] Volume Allocation Headers: would read 4 KB of .vh.sf / .sbc.sf / .fdc.sf$RS"
+    Inf "  ${DIM}[example] Directory Inodes         : would list every VM folder$RS"
+    Inf "  ${DIM}[example] VM Descriptors           : would read 4 KB of each .vmx and .vmdk$RS"
+    Inf "  ${DIM}[example] Block Storage I/O        : would read the first 1 MB of each -flat.vmdk$RS"
     Write-Host ''
-    Bad "${RD}${BD}Filesystem Status: UNKNOWN - attach and mount the datastore, then test again.$RS"
+    Bad "${RD}${BD}Result: UNKNOWN - attach and mount the datastore, then test again.$RS"
     Write-Host ''
     return $false
   }
@@ -822,11 +835,21 @@ function Test-VmfsFileSystem {
 
   $py = @"
 python3 - << 'PYEOF'
-import os, sys, json
+import os, stat, sys, json
 
 mount_dir = '$Path'
+
+def sample(path, size, limit):
+    with open(path, 'rb') as fp:
+        got = len(fp.read(limit))
+    if got < min(size, limit):
+        raise IOError(f'only {got} bytes could be read')
+    return got
+
 res = {
     'mounted': os.path.ismount(mount_dir),
+    'bytes_read': 0,
+    'bytes_total': 0,
     'system_files': {},
     'directories_count': 0,
     'files_count': 0,
@@ -881,10 +904,17 @@ for d in entries:
             res['files_count'] += len(cfiles)
             for f in cfiles:
                 fpath = os.path.join(dpath, f)
+                try:
+                    st = os.lstat(fpath)
+                except Exception as e:
+                    res['errors'].append(f'Failed to look up {f}: {e}')
+                    res['healthy'] = False
+                    continue
+                if not stat.S_ISREG(st.st_mode): continue
+                res['bytes_total'] += st.st_size
                 if f.endswith('.vmx') or (f.endswith('.vmdk') and not f.endswith('-flat.vmdk')):
                     try:
-                        with open(fpath, 'rb') as fp:
-                            _ = fp.read(4096)
+                        res['bytes_read'] += sample(fpath, st.st_size, 4096)
                         res['descriptors_ok'] += 1
                     except Exception as e:
                         res['descriptors_err'] += 1
@@ -892,8 +922,7 @@ for d in entries:
                         res['healthy'] = False
                 elif f.endswith('-flat.vmdk'):
                     try:
-                        with open(fpath, 'rb') as fp:
-                            _ = fp.read(1024 * 1024)
+                        res['bytes_read'] += sample(fpath, st.st_size, 1024 * 1024)
                         res['io_test_ok'] += 1
                     except Exception as e:
                         res['io_test_err'] += 1
@@ -943,7 +972,7 @@ PYEOF
   }
   $allSysOk = ($sysBad.Count -eq 0 -and $sysDetails.Count -gt 0)
   if ($allSysOk) {
-    Ok "Volume System Allocation Files: $($sysDetails.Count) structures verified readable."
+    Ok "Volume System Allocation Files: $($sysDetails.Count) files answered a 4 KB read."
     Inf "     $DIM$($sysDetails -join ', ')$RS"
     if ($sysMissing.Count) { Inf "     ${DIM}Not present on this volume: $($sysMissing -join ', ')$RS" }
   } elseif ($sysBad.Count) {
@@ -954,7 +983,7 @@ PYEOF
 
   # 3. Directories & inodes
   if ($tInfo.directories_count -gt 0 -and $tInfo.errors.Count -eq 0) {
-    Ok "Directory Hierarchy: $($tInfo.directories_count) VM folders, $($tInfo.files_count) files traversed with 0 inode errors."
+    Ok "Directory Hierarchy: $($tInfo.directories_count) VM folders, $($tInfo.files_count) files listed without errors."
   } elseif ($tInfo.directories_count -gt 0) {
     Note "Directory Hierarchy: $($tInfo.directories_count) VM folders, $($tInfo.files_count) files found, but errors occurred."
   } else {
@@ -963,35 +992,37 @@ PYEOF
 
   # 4. Descriptors
   if ($tInfo.descriptors_err -eq 0 -and $tInfo.descriptors_ok -gt 0) {
-    Ok "Metadata & VM Descriptors: $($tInfo.descriptors_ok) configuration & descriptor files (.vmx/.vmdk) read cleanly."
+    Ok "Metadata & VM Descriptors: $($tInfo.descriptors_ok) files (.vmx/.vmdk) answered a 4 KB read."
   } elseif ($tInfo.descriptors_err -gt 0) {
     Bad "Metadata & VM Descriptors: $($tInfo.descriptors_err) descriptor read errors encountered."
   }
 
   # 5. Data Extent I/O
   if ($tInfo.io_test_err -eq 0 -and $tInfo.io_test_ok -gt 0) {
-    Ok "Storage Extent Read I/O: $($tInfo.io_test_ok) disk images (-flat.vmdk) sampled with 0 I/O errors or timeouts."
+    Ok "Storage Extent Read I/O: $($tInfo.io_test_ok) disk images (-flat.vmdk) answered a read of their first 1 MB."
   } elseif ($tInfo.io_test_err -gt 0) {
     Bad "Storage Extent Read I/O: $($tInfo.io_test_err) disk image I/O read errors encountered."
   }
 
-  # "Healthy" has to mean something was actually read. With no folders, no
-  # descriptors and no extents, every check above passed vacuously.
-  $sawContent = (($tInfo.directories_count -gt 0) -or ($tInfo.descriptors_ok -gt 0) -or ($tInfo.io_test_ok -gt 0))
+  # With no descriptor and no extent read, every check above passed vacuously.
+  $verdict = Get-SampleVerdict $tInfo $allSysOk
+  $amount  = "$(Human $tInfo.bytes_read) of $(Human $tInfo.bytes_total)"
 
   Write-Host ''
-  if ($tInfo.healthy -and $allSysOk -and $sawContent) {
-    Ok "${GR}${BD}Filesystem Health Verdict: HEALTHY & FULLY RECOVERABLE (100% Integrity)$RS"
+  if ($verdict -eq 'PASSED') {
+    Ok "${GR}${BD}Mount readable: sample reads passed$RS ($amount read)"
+    Inf "  ${DIM}The rest was not read, so this does not show that the VMs can be recovered.$RS"
+    Inf "  ${DIM}Only a finished ddrescue map covers a whole disk image. Keep the source drive.$RS"
     Write-Host ''
     return $true
-  } elseif ($tInfo.healthy -and $allSysOk) {
-    Bad "${YL}${BD}Filesystem Health Verdict: NO CONTENT READ$RS"
-    Inf "  ${DIM}The mount answered, but no VM folder, descriptor or disk extent could be$RS"
-    Inf "  ${DIM}read from it. Confirm this is the datastore partition and not ESXi OSDATA.$RS"
+  } elseif ($verdict -eq 'EMPTY') {
+    Bad "${YL}${BD}Sample read test: NO CONTENT READ$RS"
+    Inf "  ${DIM}The mount answered, but no VM descriptor or disk image could be read from$RS"
+    Inf "  ${DIM}it. Confirm this is the datastore partition and not ESXi OSDATA.$RS"
     Write-Host ''
     return $false
   } else {
-    Bad "${RD}${BD}Filesystem Health Verdict: ISSUES DETECTED$RS"
+    Bad "${RD}${BD}Sample read test: FAILED$RS ($amount read)"
     foreach ($err in $tInfo.errors) {
       Inf "  $RD* $err$RS"
     }
@@ -1055,8 +1086,8 @@ function Show-InteractiveMenu {
   Write-Host "  $BD│$RS  $CY$BD[2]$RS  $GR$BD🔍 Attach, Mount & Inspect$RS                                                     $BD│$RS"
   Write-Host "  $BD│$RS      $DIM Full attach + mount + launch interactive visual Datastore Tree & VM cards$RS  $BD│$RS"
   Write-Host "  $BD│$RS                                                                                 $BD│$RS"
-  Write-Host "  $BD│$RS  $CY$BD[3]$RS  $BR_YL$BD🩺 Test Filesystem Health & Integrity$RS                                          $BD│$RS"
-  Write-Host "  $BD│$RS      $DIM Verify volume headers, .sf allocation, directory inodes & extent I/O$RS        $BD│$RS"
+  Write-Host "  $BD│$RS  $CY$BD[3]$RS  $BR_YL$BD🩺 Test Sample Reads$RS                                                           $BD│$RS"
+  Write-Host "  $BD│$RS      $DIM List VM folders and read the start of each file. Not a full disk check.$RS     $BD│$RS"
   Write-Host "  $BD│$RS                                                                                 $BD│$RS"
   Write-Host "  $BD│$RS  $CY$BD[4]$RS  $BR_MG$BD🔄 Cycle / Reattach & Test$RS                                                     $BD│$RS"
   Write-Host "  $BD│$RS      $DIM Cleanly detach drive, settle USB bus, re-attach to WSL, and test filesystem$RS $BD│$RS"
@@ -1222,16 +1253,17 @@ if ("$probe" -notmatch 'wsl-ok') {
 if ($Distro) { Ok "WSL reachable ($Distro)." } else { Ok 'WSL reachable.' }
 if ($DryRun) { Note '-DryRun: nothing will be changed.' }
 
+$testOk = $true
 if (($Inspect -or $Test) -and -not $Mount -and -not $Detach -and -not $Cycle) {
   $curState = Get-MountState $Src
   $isSim = ($DryRun -or ($curState -ne 'LIVE'))
   if ($Test) {
-    $null = Test-VmfsFileSystem -Path $Src -Simulated:$isSim
+    $testOk = Test-VmfsFileSystem -Path $Src -Simulated:$isSim
   }
   if ($Inspect -or -not $Test) {
     Invoke-DatastoreInspector -Path $Src -Simulated:$isSim
   }
-  Return-OrExit 0
+  Return-OrExit (Get-TestExitCode $testOk $DryRun)
   continue menuLoop
 }
 
@@ -1913,7 +1945,7 @@ if (-not $DryRun) {
 }
 
 if ($Test) {
-  $null = Test-VmfsFileSystem -Path $Src -Dev "/dev/$PartName" -Simulated:$DryRun
+  $testOk = Test-VmfsFileSystem -Path $Src -Dev "/dev/$PartName" -Simulated:$DryRun
 }
 
 if ($Inspect -or $DryRun) {
@@ -1928,7 +1960,8 @@ if ($Inspect -or $DryRun) {
 Write-Host ''; Hr
 if ($DryRun) { Note 'Plan complete. Nothing was attached or mounted, because -DryRun was set.' }
 else {
-  Ok 'Datastore is mounted and readable.'
+  if ($testOk) { Ok "Datastore is mounted at $Src." }
+  else { Bad "Datastore is mounted at $Src, but the sample read test did not pass." }
   if ($Dest -match '^/mnt/([A-Za-z])') {
     $dLetter = "$($Matches[1].ToUpper()):"
     $dCheck = "$(Wsl "df -B1 '$Dest' >/dev/null 2>&1 && echo OK || echo FAIL")"
@@ -1949,7 +1982,7 @@ Inf "  ${DIM}When the copy is done, unwind cleanly with:$RS"
 Inf "     $DIM .\vmfs-attach.ps1 -Detach$RS"
 Write-Host ''
 
-  Return-OrExit 0
+  Return-OrExit (Get-TestExitCode $testOk $DryRun)
   } catch [System.OperationCanceledException] {
     continue menuLoop
   } catch {
