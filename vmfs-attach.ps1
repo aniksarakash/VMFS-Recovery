@@ -1473,8 +1473,8 @@ if ($Detach -or $Cycle) {
 
   if ($wantRetest) {
     Write-Host ''
-    Ok 'Drive detached cleanly.'
-    Note 'Leaving the disk offline in Windows, so Windows does not use it.'
+    Inf 'Re-attaching the drive next.'
+    Note 'The disk is not brought online in between.'
     Inf "  ${DIM}Waiting for USB controller to settle before re-attaching...$RS"
     if (-not $DryRun) { Start-Sleep -Seconds 2 }
     $Detach = $false
