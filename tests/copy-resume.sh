@@ -53,6 +53,8 @@ UUID=none run second
 check "an unreadable UUID is not trusted with --yes" 'untouched && said "Cannot confirm"'
 UUID=none run second --adopt-map "$map"
 check "--adopt-map accepts it, and the known UUID is kept" '(( rc == 0 )) && kept && grep -qx vmfs_uuid=aaaa-1 "$map.id"'
+own_copy fresh; rm "$dest/vm/vm-flat.vmdk"; UUID=none run fresh
+check "a new copy does not inherit the UUID of an old one" '(( rc == 0 )) && grep -qx vmfs_uuid= "$map.id"'
 own_copy mtime; touch -d "2020-01-01" "$src/vm/vm-flat.vmdk"; run mtime
 check "a changed source is refused" 'untouched && said "different: source_mtime"'
 own_copy moved; mkdir "$tmp/moved2"; mv "$dest"/* "$dest/.vmfs-recovery" "$tmp/moved2"; dest="$tmp/moved2"; map="${map/moved/moved2}"; run moved2

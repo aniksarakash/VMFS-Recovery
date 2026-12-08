@@ -1057,8 +1057,6 @@ prepare_image() {   # $1 source image  $2 destination image  $3 map  $4 size
     if [[ -z $a || -z $b ]]; then unsure+=" $key"
     elif [[ $a != "$b" ]]; then other+=" $key"; info "    $key was $a and is now $b"
     fi
-    # Keep a UUID that was known before if it cannot be read today.
-    [[ $key == vmfs_uuid && -z $b ]] && now=${now/vmfs_uuid=/vmfs_uuid=$a}
   done
 
   if ((have == 0)) && [[ $from == "$mf" && $other != *destination* ]]; then
@@ -1097,6 +1095,9 @@ prepare_image() {   # $1 source image  $2 destination image  $3 map  $4 size
     fi
     ok "${df##*/} continues from ${from}"
   fi
+  # The user said it is the same disk, so keep a UUID that cannot be read today.
+  a=$($SUDO sed -n 's/^vmfs_uuid=//p' "$from.id" 2>/dev/null)
+  [[ -n $SOURCE_UUID ]] || now=${now/vmfs_uuid=/vmfs_uuid=$a}
   [[ -z $unsure$other && $from == "$mf" ]] || write_identity "$mf" "$now"
 }
 
