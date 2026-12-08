@@ -34,9 +34,9 @@ This is the simple choice if the source drive is healthy.
 sudo ./vmfs-copy.sh --vm "VM name" --restart --yes
 ```
 
-`--restart` moves the old image, its map and its log into `.vmfs-recovery/set-aside` and copies that image from the start. Nothing is deleted, so there has to be room for both copies. If this run is interrupted, continue without `--restart`, or it starts over again.
+`--restart` moves the old image, its map and its log into `.vmfs-recovery/set-aside` and copies that image from the start. If the copier does not know that the VM folder came from this datastore, it moves the whole folder. Nothing is deleted, so there has to be room for both copies. If this run is interrupted, continue without `--restart`, or it starts over again.
 
-It only covers images that went through `ddrescue`. Smaller files are skipped if their size and time still match. To copy a VM completely again, rename its folder in the destination and run the copier without `--restart`. It sets the old maps aside by itself.
+Otherwise it only covers images that went through `ddrescue`. Smaller files are skipped if their size and time still match. To copy a VM completely again, rename its folder in the destination and run the copier without `--restart`. It sets the old maps aside by itself.
 
 If you do it by hand, move the image and its map away together. With only the map gone, the copier does not trust the image that is left, and asks before it does anything.
 

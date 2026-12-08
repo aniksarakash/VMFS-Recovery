@@ -9,7 +9,7 @@ Key facts:
 - **vmfs6-tools describes itself as work in progress and not meant for production use.** The scripts mount VMFS6 on one partition only.
 - **ddrescue for large disk images, rsync for the rest.** ddrescue works around unreadable sectors and records in a map what it has read, so an interrupted copy can continue.
 - **"bad areas: 0" is not proof of a good copy.** ddrescue does not count areas it has not finished trying, and it does not read an area again once the map marks it as rescued. If the destination drive lost power, copy the disk again with --restart or compare it with the source. Never hash a failing drive. Image it first.
-- **A map belongs to one image from one disk.** The copier keeps a small .id file beside each map and does not continue when the datastore, the source image or the destination differs.
+- **A map belongs to one image from one disk.** The copier keeps a small .id file beside each map and does not continue when the datastore, the source image or the destination differs. It also records which datastore each VM folder came from.
 - **Keep every snapshot file.** VM-000001.vmdk and its delta or sesparse file hold everything written after the snapshot was taken.
 - **Swap files, logs and *-ctk.vmdk files are not copied.** If ESXi then reports a change tracking error, turn off ctkEnabled and comment out changeTrackPath, as Broadcom describes.
 - **Damaged datastore:** image the whole disk first, never put the only source disk into an ESXi host, and run VOMA fixes only on a clone.

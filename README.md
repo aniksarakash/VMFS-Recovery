@@ -30,7 +30,7 @@ flowchart LR
 ```
 
 - **[vmfs-attach.ps1](vmfs-attach.ps1)** (Windows) shows which disk is behind each USB device, so that you do not hand the destination drive to WSL by mistake.
-- **[vmfs-copy.sh](vmfs-copy.sh)** (WSL) continues an interrupted copy, but only from a map that belongs to the same datastore and image. It refuses a destination that is not a mounted drive, because the copy would fill the WSL disk on C:.
+- **[vmfs-copy.sh](vmfs-copy.sh)** (WSL) continues an interrupted copy, but only from a map that belongs to the same datastore and image. It does not write into a VM folder from another datastore. It also refuses a destination that is not a mounted drive, because the copy would fill the WSL disk on C:.
 - **[verify-staged.sh](verify-staged.sh)** (WSL) follows each VM's settings to every disk and snapshot file it needs, and checks sizes and `ddrescue` maps.
 
 ![The attach script listing two USB disks, marking the 932 GB disk that Windows cannot read, and matching it to its enclosure](docs/img/attach-run.png)
@@ -39,17 +39,19 @@ flowchart LR
 
 ## Quick start
 
-You need Windows with WSL2 and Ubuntu, [usbipd-win](https://github.com/dorssel/usbipd-win), and a drive with room for the full size of the virtual disks. In Ubuntu:
+You need Windows with WSL2 and Ubuntu, [Git](https://git-scm.com/download/win), [usbipd-win](https://github.com/dorssel/usbipd-win), and a drive with room for the full size of the virtual disks. In Ubuntu:
 
 ```bash
-sudo apt install vmfs6-tools gddrescue rsync python3
+sudo apt update && sudo apt install vmfs6-tools gddrescue rsync python3
 ```
 
 1. In an administrator PowerShell, attach the disk and mount the datastore:
 
    ```powershell
+   cd $HOME
    git clone https://github.com/aniksarakash/VMFS-Recovery.git
    cd VMFS-Recovery
+   Set-ExecutionPolicy -Scope Process RemoteSigned    # for this window only
    .\vmfs-attach.ps1 -DryRun    # show the plan, change nothing
    .\vmfs-attach.ps1 -Mount
    ```
@@ -57,6 +59,7 @@ sudo apt install vmfs6-tools gddrescue rsync python3
 2. In WSL, in the same folder, copy the VMs and check the copies:
 
    ```bash
+   cd /mnt/c/Users/YOUR-NAME/VMFS-Recovery
    sudo ./vmfs-copy.sh --dest /mnt/d
    sudo ./verify-staged.sh --dest /mnt/d
    ```
@@ -81,14 +84,14 @@ The attach script returns 0 or 1. [All options and codes](docs/options.md#exit-c
 
 ## What was tested
 
-**On real hardware, with earlier versions.** The screenshots show:
+**On real hardware, with earlier versions.** The screenshots are from different runs. They do not show which disk each copy came from.
 
 | | |
 |---|---|
-| Source | 932 GB "Force MP 600" disk, GPT with 5 partitions, datastore partition of 804 GB at `/dev/sde8` |
-| Enclosure | USB `0bda:9210` in UAS mode, attached with usbipd-win 5.3.0 |
-| Destination | 298 GB Toshiba MQ01ABF032 disk on USB, formatted NTFS |
-| Copy | [One 90 GB VM listed as complete, a second at 44%](docs/img/copier-resume-throughput.png), no bad areas so far |
+| Attach screenshot: disk | 932 GB "Force MP 600" disk, GPT with 5 partitions, datastore partition of 804 GB at `/dev/sde8` |
+| Attach screenshot: enclosure | USB `0bda:9210` in UAS mode, attached with usbipd-win 5.3.0 |
+| Copier screenshot: destination | 298 GB Toshiba MQ01ABF032 disk on USB, formatted NTFS |
+| Copier screenshot: copy | [One 90 GB VM listed as complete, a second at 44%](docs/img/copier-resume-throughput.png), no bad areas so far. The advice about bad areas in this old screenshot [no longer applies](docs/power-loss.md#the-destination-drive-lost-power) |
 
 **The current version, with tests only.** The [tests](tests) use small fake files and stub commands. They cover results for unreadable and unfinished images, resuming, mount handling, snapshot chains, and decisions in the attach script.
 

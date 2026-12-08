@@ -12,6 +12,8 @@
 
 **`Windows does not report disk N as read-only`.** Windows may refuse that flag for removable media. The disk is offline, and the script also sets it read-only in WSL. If that step fails too, it says so and goes on. Stop there if the disk is irreplaceable, and use a hardware write blocker or [an image](damaged-datastore.md#1-image-the-disk).
 
+**`Left disk N offline, because it would be writable`.** Windows did not set the disk read-only, so `-Online` stopped. The message shows the command that brings it online anyway.
+
 **The disk stays offline after `-Detach`.** That is intended. `-Detach -Online` brings it online after a question. To make it writable once you no longer need its contents: `Set-Disk -Number N -IsReadOnly $false`.
 
 ## Mounting
@@ -30,6 +32,8 @@
 
 **`is mounted, but listing it fails`, or `lists nothing`.** The drive was probably unplugged or attached again, and the old mount points at a device that is gone. If no copy is running, the copier offers to unmount it and mount it again.
 
+The attach script also asks, and leaves the mount alone with `-Yes`.
+
 **It does not mount, or folders are missing.** See [damaged-datastore.md](damaged-datastore.md).
 
 ## Copying
@@ -38,9 +42,17 @@
 
 **`Another copy to '/mnt/d' is running`.** Use that window, or wait. A `ddrescue` left behind by a closed window counts too.
 
-**`its map belongs to another copy`.** The destination already holds an image with this name from another datastore, or the source or the path has changed. Use another `--dest`, or `--restart` to move the old image aside.
+**`its map belongs to another copy`.** The destination already holds an image with this name from another datastore, or the source or the path has changed. Use another `--dest` and `--mapdir`, or `--restart` to move the old image aside.
+
+**`holds a VM from another datastore`, or `it is not known that they came from this datastore`.** The destination already has a folder with this name. The second message also appears for copies made by earlier versions, or when the datastore UUID could not be read. Answer yes only if files in that folder may be replaced. Otherwise use another `--dest`, rename the folder, or use `--restart` to move it aside.
+
+**`would share a map with another selected image`.** Map names have underscores instead of spaces, so two names can give the same map. Copy the second VM to another `--dest` and `--mapdir`.
+
+**`Listing ... returned an error`.** Part of the datastore could not be read, so VM folders may be missing from the list. See [damaged-datastore.md](damaged-datastore.md).
 
 **`Cannot confirm that ... came from this datastore`.** The map comes from an earlier version of the copier, or the datastore UUID could not be read. Continue only if you know that it is the same disk. Otherwise use `--restart`.
+
+**`No VM folder is called`.** Give `--vm` the full folder name, as the copier lists it.
 
 **`already exists, but has no map`.** The copier cannot know how much of that image is good. Let it move the image aside, or give it the right map with `--adopt-map`.
 
@@ -60,10 +72,14 @@
 
 **`its map covers ...`.** The image is shorter than its map says, or the map belongs to another image. Copy that disk again with `--restart`.
 
+**`which is not a valid disk descriptor`, or `is empty`.** A snapshot or disk file did not arrive whole. Do not start the VM from this copy. Compare the file with the source and copy it again.
+
 **`no descriptor points at ...`.** A flat image has no descriptor. See [a disk descriptor is missing](restore-esxi.md#a-disk-descriptor-is-missing).
 
 **`still contains ...` or other warnings about the `.vmx`.** Settings from the old host. They do not change the exit code.
 
 ## Detaching
+
+**`Several devices are attached and none was chosen`.** Name the one to detach with `-BusId`. A Linux filesystem on another USB disk has to be unmounted before you detach that disk. The script does not check this.
 
 **`The drive was not detached`.** A copy is running, or something holds the mount open, for example a shell inside `/mnt/vmfs`. Close it and try again. `-Detach -Force` detaches anyway, and a running copy will fail.

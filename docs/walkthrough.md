@@ -100,7 +100,9 @@ For each VM folder:
 
 Run the same command again to continue an interrupted copy. A small `.id` file beside each map records the datastore, the size and time of the source image, and the destination. If one of them does not match, the copier leaves that VM alone and says why.
 
-A `.vmx` that you edited in the destination is kept on the next run. Other small files that differ from the source are replaced, so edit descriptors on the ESXi host and not here.
+The copier also records which datastore each VM folder came from. It does not write into a folder from another datastore. If it cannot tell, it asks, and with `--yes` it leaves the folder alone.
+
+A `.vmx` that you edited in the destination is kept on the next run. Other files that `rsync` copies are replaced if they differ from the source, so edit descriptors on the ESXi host and not here.
 
 ## 5. Check the copy
 
