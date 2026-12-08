@@ -22,6 +22,7 @@
 #   ./vmfs-copy.sh --menu                   # force interactive menu mode
 #   ./vmfs-copy.sh --allow-local-dest       # destination may be a Linux folder
 #   ./vmfs-copy.sh --refresh-vmx            # replace .vmx files you have edited
+#   ./vmfs-copy.sh --vm NAME --adopt-map F  # continue from map F, which you know is right
 #   ./vmfs-copy.sh --vm NAME --restart      # move old disk images and maps aside, copy again
 #
 # Exit code: 0 copied, 1 something failed, 3 finished but some data was unreadable
@@ -48,6 +49,7 @@ DRY_RUN=0
 ALLOW_LOCAL_DEST=0                # accept a destination on the Linux root filesystem
 REFRESH_VMX=0                     # replace staged .vmx files that were edited
 RESTART=0                         # set old images and their maps aside first
+ADOPT=()                          # maps the user vouches for
 declare -A RESTARTED              # only once per image, also when the menu is used again
 NO_SUDO=0                         # skip sudo (already root, or source is world-readable)
 FORCE_MENU=0
@@ -77,6 +79,7 @@ while (($#)); do
     --allow-local-dest) ALLOW_LOCAL_DEST=1; shift ;;
     --refresh-vmx)  REFRESH_VMX=1; shift ;;
     --restart)      RESTART=1; shift ;;
+    --adopt-map)    ADOPT+=("${2:?missing value}"); shift 2 ;;
     --menu|-m)      FORCE_MENU=1; shift ;;
     -h|--help)      usage ;;
     *) echo "Unknown option: $1 (try --help)" >&2; exit 2 ;;
@@ -933,10 +936,10 @@ ddr_field() {
     | grep -ao "$2[[:space:]]*[0-9.]*[[:space:]]*[A-Za-z%/]*" | tail -1
 }
 
-map_rescued_end() {
+map_end() {   # $1 map  $2 block status; end of the last such block, or of any block
   local pos size st end max=0
   while read -r pos size st _; do
-    [[ $pos == 0x* && $size == 0x* && $st == '+' ]] || continue
+    [[ $pos == 0x* && $size == 0x* && $st == "${2:-$st}" ]] || continue
     end=$(( pos + size ))
     (( end > max )) && max=$end
   done < <($SUDO grep -a '^0x' -- "$1" 2>/dev/null)
@@ -961,49 +964,146 @@ map_tally() {   # $1 = mapfile  $2 = image size  -> "read lost pending"
   printf '%s %s %s\n' "$good" "$lost" "$pending"
 }
 
-map_valid_for() {
-  local need cur
-  need=$(map_rescued_end "$1")
-  (( need > 0 )) || return 0
-  cur=$($SUDO stat -c %s -- "$2" 2>/dev/null || printf 0)
-  cur=${cur:-0}
-  (( cur >= need )) && return 0
-  warn "Stale mapfile ignored: ${DIM}$1${R}"
-  info "    claims $(human "$need") already written here, but the destination holds $(human "${cur:-0}")."
+map_path() { printf '%s/%s--%s.map' "$MAPDIR" "${1// /_}" "${2// /_}"; }   # $1 VM  $2 disk file
+
+# The id of the datastore behind $SRC, as vmfs-attach.ps1 shows it. Prints nothing
+# when it cannot be read, or when two daemons serve the path from different disks.
+source_uuid() {
+  local pid args a out one all=''
+  for pid in $(fuse_pids_for "$SRC"); do
+    mapfile -d '' -t args 2>/dev/null < "/proc/$pid/cmdline" || return 0
+    one=''
+    for a in "${args[@]:1}"; do
+      [[ $a == /* && $a != "$SRC" ]] || continue
+      out=$($SUDO blkid -c /dev/null -o export "$a" 2>/dev/null)
+      a=$(sed -n 's/^UUID_SUB=//p' <<<"$out"); [[ -n $a ]] || a=$(sed -n 's/^UUID=//p' <<<"$out")
+      [[ -n $a ]] || return 0
+      one+="${one:++}$a"
+    done
+    [[ -n $one && ( -z $all || $all == "$one" ) ]] || return 0
+    all=$one
+  done
+  printf '%s\n' "$all"
+}
+
+# What a map belongs to. Kept beside it as <map>.id.
+identity() {   # $1 source image  $2 destination image  $3 size
+  printf 'vmfs_uuid=%s\nsource_size=%s\nsource_mtime=%s\ndestination=%s\n' \
+    "$SOURCE_UUID" "$3" "$($SUDO stat -c %Y -- "$1" 2>/dev/null)" "$(realpath -m -- "$2")"
+}
+
+write_identity() {   # $1 map  $2 identity
+  printf '%s\n' "$2" | $SUDO tee "$1.id.tmp" >/dev/null && $SUDO mv -f -- "$1.id.tmp" "$1.id" && return 0
+  err "Could not write $1.id"
   return 1
 }
 
-adopt_mapfile() {
-  local want=$1 sf=$2 df=$3 cand
-  if [[ -s $want ]]; then
-    map_valid_for "$want" "$df" && return 0
-    $SUDO mv -f "$want" "$want.stale-$(date +%Y%m%d-%H%M%S)" 2>/dev/null \
-      || { err "Could not set the old mapfile aside: $want"; return 1; }
-  fi
-  for cand in "$MAPDIR"/*.map "$MAPDIR"/*.mapfile "$MAPDIR"/*map.log \
-              "${HOME:-/root}"/*.map "${HOME:-/root}"/*.mapfile "${HOME:-/root}"/*map.log \
-              /root/*.map /root/*.mapfile /root/*map.log \
-              /home/*/*.map /home/*/*.mapfile /home/*/*map.log; do
-    [[ -f $cand && -s $cand ]] || continue
-    [[ $cand == "$want" ]] && continue
-    $SUDO grep -aqF -- "$df" "$cand" 2>/dev/null || continue
-    $SUDO grep -aqF -- "$sf" "$cand" 2>/dev/null || continue
-    map_valid_for "$cand" "$df" || continue
-    if $SUDO cp -f "$cand" "$want" 2>/dev/null; then
-      ok "Resuming from an earlier mapfile: ${DIM}$cand${R}"
-      return 0
+# The --adopt-map file meant for this image: it has the name of its map, or its
+# command line names the image.
+adopted_map() {   # $1 image  $2 map
+  local cand dir=${1%/*}
+  for cand in "${ADOPT[@]}"; do
+    if [[ ${cand##*/} == "${2##*/}" || $($SUDO grep -am1 '^# Command line:' -- "$cand" 2>/dev/null) == *"/${dir##*/}/${1##*/}"* ]]; then
+      printf '%s\n' "$cand"
+      return
     fi
   done
-  return 0
 }
 
-map_path() { printf '%s/%s--%s.map' "$MAPDIR" "${1// /_}" "${2// /_}"; }   # $1 VM  $2 disk file
+start_over() {   # $1 image  $2 map  $3 identity; for an image that cannot be continued
+  local free used
+  if confirm "Move it aside and copy this disk from the start? [y/N]:" n; then
+    free=$(df -B1 --output=avail "$DEST" 2>/dev/null | tail -1 | tr -d ' ')
+    used=$($SUDO stat -c %b -- "$1" 2>/dev/null)
+    ASIDE=$((ASIDE + ${used:-0} * 512))
+    if ((SEL_BYTES + ASIDE > ${free:-0})); then
+      err "There is not enough free space to keep the old image and copy it again."
+    else
+      set_aside "$1" "$2" && write_identity "$2" "$3"
+      return
+    fi
+  fi
+  info "    Nothing was changed. --restart moves it aside and starts again."
+  info "    If you have the right map for it, use --adopt-map. If rsync copied it, use --no-ddrescue."
+  return 1
+}
+
+# Decides where ddrescue starts. A map says which parts of one image were read
+# from one disk, and ddrescue never reads those parts again. So a map is used
+# only when it is known to belong to this image, or when the user says so, and an
+# existing image is never written over from the start without asking.
+prepare_image() {   # $1 source image  $2 destination image  $3 map  $4 size
+  local df=$2 mf=$3 from=$3 total=$4 now have key a b vouched='' unsure='' other='' cand end
+  [[ $total =~ ^[0-9]+$ ]] || { err "Could not read the size of $1"; return 1; }
+  now=$(identity "$1" "$df" "$total")
+  have=$($SUDO stat -c %s -- "$df" 2>/dev/null); have=${have:-0}
+
+  cand=$(adopted_map "$df" "$mf")
+  for a in "${ADOPT[@]}"; do [[ $a -ef $mf ]] && vouched=1; done
+  if ! $SUDO test -s "$mf"; then
+    if [[ -n $cand ]]; then
+      from=$cand; vouched=1
+    elif ((have == 0)); then
+      write_identity "$mf" "$now"; return
+    else
+      warn "$df already exists, but has no map. How much of it is good, and from which disk, is unknown."
+      start_over "$df" "$mf" "$now"; return
+    fi
+  fi
+
+  for key in vmfs_uuid source_size source_mtime destination; do
+    a=$($SUDO sed -n "s/^$key=//p" "$from.id" 2>/dev/null); b=$(sed -n "s/^$key=//p" <<<"$now")
+    if [[ -z $a || -z $b ]]; then unsure+=" $key"
+    elif [[ $a != "$b" ]]; then other+=" $key"; info "    $key was $a and is now $b"
+    fi
+    # Keep a UUID that was known before if it cannot be read today.
+    [[ $key == vmfs_uuid && -z $b ]] && now=${now/vmfs_uuid=/vmfs_uuid=$a}
+  done
+
+  if ((have == 0)) && [[ $from == "$mf" && $other != *destination* ]]; then
+    info "$df is gone, so its old map is no use."
+    set_aside "$df" "$mf" && write_identity "$mf" "$now"; return
+  fi
+  if [[ $other == *vmfs_uuid* || $other == *source_size* || ( -n $other && -z $vouched ) ]]; then
+    err "$df is not continued: its map belongs to another copy (different:$other)."
+    info "    Nothing was changed. Use another --dest and --mapdir to keep both copies, or --restart to move the old one aside."
+    [[ $other == *vmfs_uuid* || $other == *source_size* ]] \
+      || info "    If you know it is the same disk image: --adopt-map '$from'"
+    return 1
+  fi
+  end=$(map_end "$from")
+  if ((end != total)); then
+    warn "The map $from covers $end bytes, but the source disk has $total. It cannot be used."
+    start_over "$df" "$mf" "$now"; return
+  fi
+  end=$(map_end "$from" +)
+  if ((end > have)); then
+    warn "The map $from says $end bytes were written, but $df has $have. It cannot be used."
+    start_over "$df" "$mf" "$now"; return
+  fi
+  if [[ -n $unsure && -z $vouched ]]; then
+    warn "Cannot confirm that $df came from this datastore (unknown:$unsure)."
+    info "    Continuing skips every part its map marks as read. Do it only if this is the same disk."
+    if ! confirm "Continue from the old map? [y/N]:" n; then
+      info "    Nothing was changed. Use --adopt-map '$mf' to continue from it, or --restart to start again."
+      return 1
+    fi
+  fi
+  if [[ $from != "$mf" ]]; then
+    if ! { $SUDO cp -- "$from" "$mf.tmp" && $SUDO mv -f -- "$mf.tmp" "$mf"; }; then
+      err "Could not copy $from to $mf"
+      return 1
+    fi
+    ok "${df##*/} continues from ${from}"
+  fi
+  [[ -z $unsure$other && $from == "$mf" ]] || write_identity "$mf" "$now"
+}
 
 # Moves an image with its map and log into a new folder on the same drive, so
 # the move needs no space and nothing is deleted or overwritten.
 set_aside() {   # $1 image  $2 map
   local dir f found=()
-  for f in "$1" "$2" "${2%.map}.ddrescue.log"; do $SUDO test -e "$f" && found+=("$f"); done
+  for f in "$1" "$2" "$2.id" "${2%.map}.ddrescue.log"; do $SUDO test -e "$f" && found+=("$f"); done
   ((${#found[@]})) || return 0
   f=${1%/*}
   dir="$DEST/.vmfs-recovery/set-aside/$(date +%Y%m%d-%H%M%S)--${f##*/}--${1##*/}"
@@ -1030,7 +1130,6 @@ big_images() {   # $1 source folder
 copy_big() {
   local sf=$1 df=$2 mf=$3 total=$4 label=$5
   local log="${mf%.map}.ddrescue.log"
-  adopt_mapfile "$mf" "$sf" "$df" || return 1
   printf '    %sddrescue ->%s %s %s(%s)%s\n' "$CY" "$R" "$label" "$DIM" "$(human "$total")" "$R"
   printf '\033[?25l'
 
@@ -1153,11 +1252,16 @@ execute_copy() {
   local count=0
   local DONE=() LOSSY=() FAILED=() BIG=()
   local -A REFUSED=()
+  local SOURCE_UUID='' ASIDE=0
 
   if ((RESTART && !USE_DDRESCUE)); then
     err "--restart is for images copied with ddrescue, which is missing or switched off."
     return 1
   fi
+  local f mapf
+  for f in "${ADOPT[@]}"; do
+    $SUDO test -s "$f" || { err "--adopt-map: cannot read $f, or it is empty."; return 1; }
+  done
 
   local SEL_BYTES=0
   printf '\n%s\n' "${B}Recovery Plan Summary:${R}"
@@ -1211,16 +1315,28 @@ execute_copy() {
   fi
 
   # Settle every image before the first long copy starts.
-  local f mapf
+  SOURCE_UUID=$(source_uuid)
+  [[ -n $SOURCE_UUID ]] || ((!USE_DDRESCUE)) \
+    || info "The datastore UUID could not be read, so a later run will ask before it continues these images."
   for i in "${SEL[@]}"; do
     local name=${NAMES[i-1]}
     mapfile -d '' -t BIG < <(big_images "$SRC/$name")
     for f in "${BIG[@]}"; do
       mapf=$(map_path "$name" "${f##*/}")
       if ((RESTART)) && [[ -z ${RESTARTED[$mapf]:-} ]]; then
-        if set_aside "$DEST/$name/${f##*/}" "$mapf"; then RESTARTED[$mapf]=1; else REFUSED[$name]=1; fi
+        if set_aside "$DEST/$name/${f##*/}" "$mapf"; then RESTARTED[$mapf]=1; else REFUSED[$name]=1; continue; fi
       fi
+      prepare_image "$f" "$DEST/$name/${f##*/}" "$mapf" "$($SUDO stat -c %s -- "$f")" || REFUSED[$name]=1
     done
+    # rsync would replace an image that ddrescue made, without looking at its map.
+    while IFS= read -r -d '' f; do
+      for mapf in "${BIG[@]}"; do [[ $mapf == "$f" ]] && continue 2; done
+      mapf=$(map_path "$name" "${f##*/}")
+      $SUDO test -s "$mapf" && $SUDO test -s "$DEST/$name/${f##*/}" || continue
+      err "$DEST/$name/${f##*/} was copied with ddrescue, and now rsync would replace it."
+      info "    Use ddrescue and the same --big-mb as before, or move the image and $mapf away."
+      REFUSED[$name]=1
+    done < <($SUDO find "$SRC/$name" -maxdepth 1 -type f -name '*.vmdk' -print0 2>/dev/null)
   done
 
   for i in "${SEL[@]}"; do

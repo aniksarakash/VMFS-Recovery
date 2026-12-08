@@ -49,6 +49,12 @@ cat > "$bin/ps" <<'STUB'
 [[ ${PS_LIST:-} == fail ]] && exit 1
 echo "1 1 init /sbin/init"; echo "${PS_LIST:-}"
 STUB
+# UUID is the datastore id; "none" means that it cannot be read.
+cat > "$bin/blkid" <<'STUB'
+#!/usr/bin/env bash
+[[ ${UUID:-} == none ]] && exit 2
+echo "UUID_SUB=${UUID:-aaaa-1}"
+STUB
 # Git Bash has no flock, so perl takes the lock on the given descriptor.
 cat > "$bin/flock" <<STUB
 #!/usr/bin/env bash
@@ -79,7 +85,7 @@ for f in "$from"*; do
   (( skip )) || [[ -n ${DROP:-} && $f == *"$DROP" ]] || cp "$f" "$to"
 done
 STUB
-for t in sudo mount umount fusermount lsblk blkid vmfs6-fuse nsenter; do
+for t in sudo mount umount fusermount lsblk vmfs6-fuse nsenter; do
   printf '#!/usr/bin/env bash\necho "%s $*" >> "%s/unexpected"\nexit 1\n' "$t" "$tmp" > "$bin/$t"
 done
 chmod +x "$bin"/*

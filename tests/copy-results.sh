@@ -3,6 +3,7 @@
 # findmnt and the mount tools are stubs, so no drive is read or mounted.
 # Usage: tests/copy-results.sh [path to vmfs-copy.sh]
 . "$(dirname "$0")/stubs.sh"
+start_daemon
 
 run clean
 check "a full copy passes" '(( rc == 0 )) && said "vm copied: no read errors"'
